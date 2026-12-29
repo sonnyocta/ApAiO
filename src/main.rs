@@ -1,0 +1,1631 @@
+#![windows_subsystem = "windows"]
+
+mod resetter;
+
+use eframe::egui;
+use std::fs;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+use winreg::enums::*;
+use winreg::RegKey;
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+const APP_VERSION: &str = "1.0.1";
+
+fn load_app_icon() -> egui::IconData {
+    let icon_bytes = include_bytes!("../icon.png");
+    eframe::icon_data::from_png_bytes(icon_bytes)
+        .expect("Gagal membaca icon.png! Pastikan file benar-benar berformat PNG.")
+}
+
+fn apply_modern_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+
+    // Palet matte modern minimalis (ala Windows 11 / Fluent Dark)
+    let bg_base = egui::Color32::from_rgb(18, 20, 24);
+    let bg_surface = egui::Color32::from_rgb(24, 27, 33);
+    let bg_card = egui::Color32::from_rgb(30, 34, 42);
+    let border_subtle = egui::Color32::from_rgb(44, 49, 60);
+    let accent = egui::Color32::from_rgb(59, 130, 246);
+
+    visuals.panel_fill = bg_base;
+    visuals.window_fill = bg_surface;
+    visuals.faint_bg_color = bg_surface;
+    visuals.extreme_bg_color = egui::Color32::from_rgb(14, 16, 20);
+
+    visuals.widgets.noninteractive.bg_fill = bg_card;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, border_subtle);
+    visuals.widgets.noninteractive.rounding = egui::Rounding::same(8.0);
+
+    visuals.widgets.inactive.bg_fill = bg_card;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border_subtle);
+    visuals.widgets.inactive.rounding = egui::Rounding::same(8.0);
+
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(40, 46, 58);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, accent);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
+
+    visuals.widgets.active.bg_fill = accent;
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, accent);
+    visuals.widgets.active.rounding = egui::Rounding::same(8.0);
+
+    visuals.selection.bg_fill = accent;
+    visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    visuals.window_rounding = egui::Rounding::same(10.0);
+
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 7.0);
+    style.spacing.window_margin = egui::Margin::same(14.0);
+    ctx.set_style(style);
+}
+
+fn main() -> eframe::Result<()> {
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size([920.0, 700.0])
+        .with_min_inner_size([780.0, 560.0])
+        .with_resizable(true)
+        .with_title("ApAiO - All-in-One Windows Utility")
+        .with_icon(load_app_icon());
+
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "ApAiO",
+        options,
+        Box::new(|cc| {
+            apply_modern_theme(&cc.egui_ctx);
+            Box::new(ApAiOApp::default())
+        }),
+    )
+}
+
+#[derive(PartialEq)]
+enum Page {
+    Sharing,
+    Printers,
+    ResetGuide,
+    Hardware,
+    Maintenance,
+    Updates,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum PrinterBrand {
+    Epson,
+    Canon,
+    HpBrother,
+}
+
+#[derive(Clone)]
+struct PrinterInfo {
+    name: String,
+    driver: String,
+    port: String,
+    shared: String,
+}
+
+#[derive(Clone)]
+struct DiskInfo {
+    model: String,
+    media_type: String,
+    size_gb: u64,
+    health: String,
+}
+
+#[derive(Clone)]
+struct VolumeInfo {
+    letter: String,
+    total_gb: f32,
+    free_gb: f32,
+}
+
+#[derive(Clone)]
+struct RamStick {
+    slot: String,
+    capacity_gb: u64,
+    speed_mhz: String,
+    manufacturer: String,
+}
+
+#[derive(Clone, Default)]
+struct BatteryInfo {
+    present: bool,
+    design_mwh: u32,
+    full_mwh: u32,
+    cycle_count: u32,
+    health_pct: f32,
+}
+
+#[derive(Default)]
+struct HardwareReport {
+    scanned: bool,
+    cpu_name: String,
+    mobo_info: String,
+    total_ram_gb: u64,
+    total_disk_gb: u64,
+    disks: Vec<DiskInfo>,
+    volumes: Vec<VolumeInfo>,
+    ram_sticks: Vec<RamStick>,
+    driver_issues: Vec<String>,
+    battery: BatteryInfo,
+    status_msg: String,
+}
+
+impl HardwareReport {
+    fn scan() -> Self {
+        let mut report = Self {
+            scanned: true,
+            status_msg: "Pemindaian hardware & total kapasitas selesai.".to_string(),
+            ..Default::default()
+        };
+
+        let sys_script = r#"
+$cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name).Trim()
+$mb = Get-CimInstance Win32_BaseBoard | Select-Object -First 1
+Write-Output "CPU|$cpu"
+Write-Output "MB|$($mb.Manufacturer) $($mb.Product)"
+"#;
+        if let Ok(out) = Command::new("powershell")
+            .args(["-NoProfile", "-Command", sys_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some(val) = line.strip_prefix("CPU|") {
+                    report.cpu_name = val.trim().to_string();
+                } else if let Some(val) = line.strip_prefix("MB|") {
+                    report.mobo_info = val.trim().to_string();
+                }
+            }
+        }
+
+        let disk_script = r#"
+Get-PhysicalDisk | ForEach-Object {
+    $gb = [math]::Round($_.Size / 1GB, 0)
+    "$($_.FriendlyName)|$($_.MediaType)|$gb|$($_.HealthStatus)"
+}
+"#;
+        if let Ok(out) = Command::new("powershell")
+            .args(["-NoProfile", "-Command", disk_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let parts: Vec<&str> = line.trim().split('|').collect();
+                if parts.len() >= 4 && !parts[0].is_empty() {
+                    let gb: u64 = parts[2].trim().parse().unwrap_or(0);
+                    report.total_disk_gb += gb;
+                    report.disks.push(DiskInfo {
+                        model: parts[0].to_string(),
+                        media_type: parts[1].to_string(),
+                        size_gb: gb,
+                        health: parts[3].to_string(),
+                    });
+                }
+            }
+        }
+
+        let vol_script = r#"
+Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
+    $tot = [math]::Round($_.Size / 1GB, 1)
+    $free = [math]::Round($_.FreeSpace / 1GB, 1)
+    "$($_.DeviceID)|$tot|$free"
+}
+"#;
+        if let Ok(out) = Command::new("powershell")
+            .args(["-NoProfile", "-Command", vol_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let parts: Vec<&str> = line.trim().split('|').collect();
+                if parts.len() >= 3 && !parts[0].is_empty() {
+                    let total_gb: f32 = parts[1].trim().replace(',', ".").parse().unwrap_or(0.0);
+                    let free_gb: f32 = parts[2].trim().replace(',', ".").parse().unwrap_or(0.0);
+                    report.volumes.push(VolumeInfo {
+                        letter: parts[0].trim().to_string(),
+                        total_gb,
+                        free_gb,
+                    });
+                }
+            }
+        }
+
+        let ram_script = r#"
+Get-CimInstance Win32_PhysicalMemory | ForEach-Object {
+    $gb = [math]::Round($_.Capacity / 1GB, 0)
+    "$($_.DeviceLocator)|$gb|$($_.Speed)|$($_.Manufacturer)"
+}
+"#;
+        if let Ok(out) = Command::new("powershell")
+            .args(["-NoProfile", "-Command", ram_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let parts: Vec<&str> = line.trim().split('|').collect();
+                if parts.len() >= 4 && !parts[1].is_empty() {
+                    let gb: u64 = parts[1].trim().parse().unwrap_or(0);
+                    report.total_ram_gb += gb;
+                    report.ram_sticks.push(RamStick {
+                        slot: parts[0].trim().to_string(),
+                        capacity_gb: gb,
+                        speed_mhz: format!("{} MHz", parts[2].trim()),
+                        manufacturer: parts[3].trim().to_string(),
+                    });
+                }
+            }
+        }
+
+        let drv_script = r#"
+Get-PnpDevice | Where-Object { $_.Status -eq 'Error' } | ForEach-Object { "$($_.FriendlyName) ($($_.Class))" }
+"#;
+        if let Ok(out) = Command::new("powershell")
+            .args(["-NoProfile", "-Command", drv_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    report.driver_issues.push(trimmed.to_string());
+                }
+            }
+        }
+
+        let bat_script = r#"
+$bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $bat) {
+    Write-Output "NO_BATTERY"
+} else {
+    $static = Get-CimInstance -Namespace root\wmi -ClassName BatteryStaticData -ErrorAction SilentlyContinue | Select-Object -First 1
+    $full = Get-CimInstance -Namespace root\wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1
+    $cycle = Get-CimInstance -Namespace root\wmi -ClassName BatteryCycleCount -ErrorAction SilentlyContinue | Select-Object -First 1
+    $d = if ($static -and $static.DesignedCapacity) { $static.DesignedCapacity } else { 0 }
+    $f = if ($full -and $full.FullChargedCapacity) { $full.FullChargedCapacity } else { 0 }
+    $c = if ($cycle -and $cycle.CycleCount) { $cycle.CycleCount } else { 0 }
+    Write-Output "BAT|$d|$f|$c"
+}
+"#;
+        if let Ok(out) = Command::new("powershell")
+            .args(["-NoProfile", "-Command", bat_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some(rest) = line.trim().strip_prefix("BAT|") {
+                    let parts: Vec<&str> = rest.split('|').collect();
+                    if parts.len() >= 3 {
+                        let design: u32 = parts[0].trim().parse().unwrap_or(0);
+                        let full: u32 = parts[1].trim().parse().unwrap_or(0);
+                        let cycle: u32 = parts[2].trim().parse().unwrap_or(0);
+                        let pct = if design > 0 && full > 0 {
+                            (full as f32 / design as f32) * 100.0
+                        } else {
+                            0.0
+                        };
+                        report.battery = BatteryInfo {
+                            present: true,
+                            design_mwh: design,
+                            full_mwh: full,
+                            cycle_count: cycle,
+                            health_pct: pct,
+                        };
+                    }
+                }
+            }
+        }
+
+        report
+    }
+}
+
+struct StatusCheck {
+    fix_11b_ok: bool,
+    fix_709_ok: bool,
+    fix_rpc_pipe_ok: bool,
+    fix_guest_auth_ok: bool,
+    fix_smb_signing_ok: bool,
+    fix_discovery_ok: bool,
+}
+
+impl StatusCheck {
+    fn scan() -> Self {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+
+        let fix_11b_ok = hklm
+            .open_subkey(r"System\CurrentControlSet\Control\Print")
+            .and_then(|k| k.get_value::<u32, _>("RpcAuthnLevelPrivacyEnabled"))
+            .map(|v| v == 0)
+            .unwrap_or(false);
+
+        let fix_709_ok = hklm
+            .open_subkey(r"Software\Policies\Microsoft\Windows NT\Printers\PointAndPrint")
+            .and_then(|k| k.get_value::<u32, _>("RestrictDriverInstallationToAdministrators"))
+            .map(|v| v == 0)
+            .unwrap_or(false);
+
+        let fix_rpc_pipe_ok = hklm
+            .open_subkey(r"Software\Policies\Microsoft\Windows NT\Printers\RPC")
+            .and_then(|k| k.get_value::<u32, _>("RpcUseNamedPipeProtocol"))
+            .map(|v| v == 1)
+            .unwrap_or(false);
+
+        let fix_guest_auth_ok = hklm
+            .open_subkey(r"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters")
+            .and_then(|k| k.get_value::<u32, _>("AllowInsecureGuestAuth"))
+            .map(|v| v == 1)
+            .unwrap_or(false);
+
+        let fix_smb_signing_ok = hklm
+            .open_subkey(r"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters")
+            .and_then(|k| k.get_value::<u32, _>("RequireSecuritySignature"))
+            .map(|v| v == 0)
+            .unwrap_or(false);
+
+        let fix_discovery_ok = Command::new("sc")
+            .args(["query", "FDResPub"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).contains("RUNNING"))
+            .unwrap_or(false);
+
+        Self {
+            fix_11b_ok,
+            fix_709_ok,
+            fix_rpc_pipe_ok,
+            fix_guest_auth_ok,
+            fix_smb_signing_ok,
+            fix_discovery_ok,
+        }
+    }
+
+    fn all_ok(&self) -> bool {
+        self.fix_11b_ok
+            && self.fix_709_ok
+            && self.fix_rpc_pipe_ok
+            && self.fix_guest_auth_ok
+            && self.fix_smb_signing_ok
+            && self.fix_discovery_ok
+    }
+}
+
+struct ApAiOApp {
+    page: Page,
+    selected_brand: PrinterBrand,
+    selected_printer_idx: usize,
+    status: StatusCheck,
+    logs: Vec<(String, bool)>,
+    printers: Vec<PrinterInfo>,
+    printer_status_msg: String,
+    reset_guide_msg: String,
+    hardware: HardwareReport,
+    maint_msg: String,
+    show_restore_confirm: bool,
+    show_restart_confirm: bool,
+    update_msg: String,
+    update_url: Option<String>,
+    update_exe_url: Option<String>,
+    update_available: bool,
+}
+
+impl Default for ApAiOApp {
+    fn default() -> Self {
+        let mut app = Self {
+            page: Page::Sharing,
+            selected_brand: PrinterBrand::Epson,
+            selected_printer_idx: 0,
+            status: StatusCheck::scan(),
+            logs: vec![(
+                "ApAiO v1.0.0 siap. Engine Native USB RAW aktif.".to_string(),
+                false,
+            )],
+            printers: Vec::new(),
+            printer_status_msg: String::new(),
+            reset_guide_msg: "Siap mengirim perintah langsung ke printer (Pure ApAiO Engine)."
+                .to_string(),
+            hardware: HardwareReport::default(),
+            maint_msg: "Pilih tindakan perawatan sistem di bawah ini.".to_string(),
+            show_restore_confirm: false,
+            show_restart_confirm: false,
+            update_msg: "Klik tombol di bawah untuk mengecek rilis terbaru di GitHub.".to_string(),
+            update_url: None,
+            update_exe_url: None,
+            update_available: false,
+        };
+        app.refresh_printers();
+        app
+    }
+}
+
+impl ApAiOApp {
+    fn add_log(&mut self, msg: impl Into<String>, is_err: bool) {
+        self.logs.push((msg.into(), is_err));
+    }
+
+    fn clear_logs(&mut self) {
+        self.logs.clear();
+    }
+
+    fn rescan_status(&mut self) {
+        self.status = StatusCheck::scan();
+    }
+
+    fn open_battery_report_html() {
+        let report_path = r"C:\Windows\Temp\apaio_battery_report.html";
+        let _ = Command::new("powercfg")
+            .args(["/batteryreport", "/output", report_path])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", report_path])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+
+    fn test_print(printer_name: &str) -> bool {
+        Command::new("rundll32")
+            .args(["printui.dll,PrintUIEntry", "/k", "/n", printer_name])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok()
+    }
+
+    fn remove_printer(&mut self, printer_name: &str) {
+        let escaped = printer_name.replace('\'', "''");
+        let cmd = format!("Remove-Printer -Name '{}'", escaped);
+        let status = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        match status {
+            Ok(out) if out.status.success() => {
+                self.printer_status_msg = format!("Printer '{}' berhasil dihapus.", printer_name);
+                self.refresh_printers();
+            }
+            _ => {
+                self.printer_status_msg = format!(
+                    "Gagal menghapus '{}'. Pastikan dijalankan sebagai Administrator.",
+                    printer_name
+                );
+            }
+        }
+    }
+
+    fn full_reset_printer_spooler(&mut self) {
+        let _ = Command::new("net")
+            .args(["stop", "spooler", "/y"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let mut count = 0;
+        if let Ok(entries) = fs::read_dir(Path::new(r"C:\Windows\System32\spool\PRINTERS")) {
+            for entry in entries.flatten() {
+                if fs::remove_file(entry.path()).is_ok() {
+                    count += 1;
+                }
+            }
+        }
+        let _ = Command::new("net")
+            .args(["start", "spooler"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let msg = format!(
+            "Reset Spooler & antrean selesai! {} file antrean macet dihapus.",
+            count
+        );
+        self.printer_status_msg = msg.clone();
+        self.reset_guide_msg = msg;
+    }
+
+    fn clean_temp_files(&mut self) {
+        let mut removed = 0u32;
+        if let Ok(temp_dir) = std::env::var("TEMP") {
+            if let Ok(entries) = fs::read_dir(temp_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() {
+                        if fs::remove_file(&path).is_ok() {
+                            removed += 1;
+                        }
+                    } else if path.is_dir() && fs::remove_dir_all(&path).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(r"C:\Windows\Temp") {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    if fs::remove_file(&path).is_ok() {
+                        removed += 1;
+                    }
+                } else if path.is_dir() && fs::remove_dir_all(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        let _ = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Clear-RecycleBin -Force -ErrorAction SilentlyContinue",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        self.maint_msg = format!(
+            "Selesai! {} file/folder sampah (Temp) dihapus & Recycle Bin dikosongkan.",
+            removed
+        );
+    }
+
+    fn flush_dns_reset_net(&mut self) {
+        let _ = Command::new("ipconfig")
+            .args(["/flushdns"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = Command::new("netsh")
+            .args(["winsock", "reset"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        self.maint_msg =
+            "Flush DNS & Reset Winsock selesai. Disarankan restart PC jika jaringan masih bermasalah."
+                .to_string();
+    }
+
+    fn check_github_update(&mut self) {
+        self.update_available = false;
+        self.update_url = None;
+        self.update_exe_url = None;
+
+        let script = r#"
+try {
+    $res = Invoke-RestMethod -Uri 'https://api.github.com/repos/sonnyocta/ApAiO/releases/latest' -Headers @{'User-Agent'='ApAiO-Updater'} -TimeoutSec 10
+    $exe = ($res.assets | Where-Object { $_.name -like '*.exe' } | Select-Object -First 1 -ExpandProperty browser_download_url)
+    "$($res.tag_name)|$($res.html_url)|$exe"
+} catch {
+    "ERROR|$($_.Exception.Message)"
+}
+"#;
+        let output = Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+
+        match output {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let parts: Vec<&str> = text.split('|').collect();
+                if parts.len() >= 2 && parts[0] != "ERROR" && !parts[0].is_empty() {
+                    let latest_tag = parts[0].trim();
+                    let latest_clean = latest_tag.trim_start_matches(['v', 'V']);
+                    let url = parts[1].trim().to_string();
+                    let exe_url = parts
+                        .get(2)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+
+                    if latest_clean != APP_VERSION {
+                        self.update_available = true;
+                        self.update_url = Some(url);
+                        self.update_exe_url = exe_url;
+                        self.update_msg = format!(
+                            "Versi baru tersedia: {} (kamu memakai v{}).",
+                            latest_tag, APP_VERSION
+                        );
+                    } else {
+                        self.update_msg =
+                            format!("Kamu sudah menggunakan versi terbaru ({}).", latest_tag);
+                    }
+                } else {
+                    self.update_msg =
+                        "Gagal mengecek update. Pastikan internet terhubung.".to_string();
+                }
+            }
+            Err(_) => {
+                self.update_msg = "Gagal menjalankan pengecekan update.".to_string();
+            }
+        }
+    }
+
+    fn download_and_install_update(&mut self, exe_url: &str) {
+        if let Ok(current_exe) = std::env::current_exe() {
+            let new_exe = current_exe.with_file_name("ApAiO_new.exe");
+            let bat_path = std::env::temp_dir().join("apaio_updater.bat");
+
+            let dl_cmd = format!(
+                "Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing",
+                exe_url,
+                new_exe.to_string_lossy()
+            );
+            let res = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &dl_cmd])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+
+            if let Ok(out) = res {
+                if out.status.success() && new_exe.exists() {
+                    let bat_content = format!(
+                        "@echo off\r\ntimeout /t 2 /nobreak >nul\r\nmove /Y \"{}\" \"{}\"\r\nstart \"\" \"{}\"\r\ndel \"%~f0\"\r\n",
+                        new_exe.to_string_lossy(),
+                        current_exe.to_string_lossy(),
+                        current_exe.to_string_lossy()
+                    );
+                    if fs::write(&bat_path, bat_content).is_ok() {
+                        let _ = Command::new("cmd")
+                            .args(["/C", "start", "", &bat_path.to_string_lossy()])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .spawn();
+                        std::process::exit(0);
+                    }
+                }
+            }
+        }
+        self.update_msg =
+            "Gagal mengunduh update otomatis. Coba gunakan tombol 'Buka Halaman Rilis'."
+                .to_string();
+    }
+
+    fn delete_reg_value(hklm: &RegKey, path: &str, name: &str) {
+        if let Ok(key) = hklm.open_subkey_with_flags(path, KEY_SET_VALUE) {
+            let _ = key.delete_value(name);
+        }
+    }
+
+    fn restore_defaults(&mut self) {
+        self.add_log("[*] Mengembalikan Registry ke bawaan Windows...", false);
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        Self::delete_reg_value(&hklm, r"System\CurrentControlSet\Control\Print", "RpcAuthnLevelPrivacyEnabled");
+        Self::delete_reg_value(&hklm, r"Software\Policies\Microsoft\Windows NT\Printers\PointAndPrint", "RestrictDriverInstallationToAdministrators");
+        Self::delete_reg_value(&hklm, r"Software\Policies\Microsoft\Windows NT\Printers\RPC", "RpcUseNamedPipeProtocol");
+        Self::delete_reg_value(&hklm, r"Software\Policies\Microsoft\Windows NT\Printers\RPC", "RpcAuthentication");
+        Self::delete_reg_value(&hklm, r"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth");
+        Self::delete_reg_value(&hklm, r"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "RequireSecuritySignature");
+        self.add_log("    -> OK: Nilai Registry perbaikan berhasil dihapus", false);
+        self.restart_spooler_saja();
+        self.rescan_status();
+        self.add_log("[SELESAI] Pengaturan kembali ke bawaan Windows. Silakan restart PC.", false);
+    }
+
+    fn refresh_printers(&mut self) {
+        self.printers.clear();
+        let script = r#"Get-Printer | ForEach-Object { "$($_.Name)|$($_.DriverName)|$($_.PortName)|$($_.Shared)" }"#;
+        let output = Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+
+        match output {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let parts: Vec<&str> = line.trim().split('|').collect();
+                    if parts.len() >= 4 && !parts[0].is_empty() {
+                        self.printers.push(PrinterInfo {
+                            name: parts[0].to_string(),
+                            driver: parts[1].to_string(),
+                            port: parts[2].to_string(),
+                            shared: if parts[3].eq_ignore_ascii_case("true") {
+                                "Ya (Shared)".to_string()
+                            } else {
+                                "Tidak".to_string()
+                            },
+                        });
+                    }
+                }
+                self.printer_status_msg = if self.printers.is_empty() {
+                    "Tidak ada printer yang terdeteksi.".to_string()
+                } else {
+                    format!("{} printer ditemukan.", self.printers.len())
+                };
+            }
+            Err(e) => {
+                self.printer_status_msg = format!("Gagal membaca daftar printer: {}", e);
+            }
+        }
+    }
+
+    fn fix_0x11b(&mut self) {
+        self.add_log("[*] Memperbaiki Error 0x0000011b (RPC Privacy)...", false);
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        match hklm.create_subkey(r"System\CurrentControlSet\Control\Print") {
+            Ok((key, _)) => match key.set_value("RpcAuthnLevelPrivacyEnabled", &0u32) {
+                Ok(_) => self.add_log("    -> OK: RpcAuthnLevelPrivacyEnabled = 0", false),
+                Err(e) => self.add_log(format!("    -> GAGAL: {}", e), true),
+            },
+            Err(e) => self.add_log(format!("    -> GAGAL: {}", e), true),
+        }
+    }
+
+    fn fix_0x709_dan_0x7c(&mut self) {
+        self.add_log("[*] Memperbaiki Error 0x00000709 & 0x0000007c...", false);
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        if let Ok((key, _)) = hklm.create_subkey(r"Software\Policies\Microsoft\Windows NT\Printers\PointAndPrint") {
+            match key.set_value("RestrictDriverInstallationToAdministrators", &0u32) {
+                Ok(_) => self.add_log("    -> OK: RestrictDriverInstallationToAdministrators = 0", false),
+                Err(e) => self.add_log(format!("    -> GAGAL PointAndPrint: {}", e), true),
+            }
+        }
+        if let Ok((key, _)) = hklm.create_subkey(r"Software\Policies\Microsoft\Windows NT\Printers\RPC") {
+            let _ = key.set_value("RpcUseNamedPipeProtocol", &1u32);
+            let _ = key.set_value("RpcAuthentication", &0u32);
+            self.add_log("    -> OK: RpcUseNamedPipeProtocol = 1 & RpcAuthentication = 0", false);
+        }
+    }
+
+    fn fix_0xbcb_dan_firewall(&mut self) {
+        self.add_log("[*] Mengaktifkan Guest Auth & Firewall Printer...", false);
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        if let Ok((key, _)) = hklm.create_subkey(r"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters") {
+            match key.set_value("AllowInsecureGuestAuth", &1u32) {
+                Ok(_) => self.add_log("    -> OK: AllowInsecureGuestAuth = 1", false),
+                Err(e) => self.add_log(format!("    -> GAGAL Guest Auth: {}", e), true),
+            }
+        }
+        let _ = Command::new("netsh")
+            .args(["advfirewall", "firewall", "set", "rule", "group=File and Printer Sharing", "new", "enable=Yes"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        self.add_log("    -> OK: Firewall 'File and Printer Sharing' aktif", false);
+    }
+
+    fn fix_sharing_folder(&mut self) {
+        self.add_log("[*] Memperbaiki Sharing Folder (SMB & Network Discovery)...", false);
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        if let Ok((key, _)) = hklm.create_subkey(r"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters") {
+            let _ = key.set_value("AllowInsecureGuestAuth", &1u32);
+            match key.set_value("RequireSecuritySignature", &0u32) {
+                Ok(_) => self.add_log("    -> OK: RequireSecuritySignature = 0", false),
+                Err(e) => self.add_log(format!("    -> GAGAL SMB Signing: {}", e), true),
+            }
+        }
+        for group in ["File and Printer Sharing", "Network Discovery"] {
+            let _ = Command::new("netsh")
+                .args(["advfirewall", "firewall", "set", "rule", &format!("group={}", group), "new", "enable=Yes"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+        for svc in ["FDResPub", "fdPHost", "LanmanServer", "LanmanWorkstation"] {
+            let _ = Command::new("sc").args(["config", svc, "start=", "auto"]).creation_flags(CREATE_NO_WINDOW).output();
+            let _ = Command::new("net").args(["start", svc]).creation_flags(CREATE_NO_WINDOW).output();
+        }
+        self.add_log("    -> OK: Firewall & layanan Network Discovery aktif", false);
+    }
+
+    fn reset_spooler(&mut self) {
+        self.add_log("[*] Menghentikan Print Spooler & menghapus antrean macet...", false);
+        let _ = Command::new("net").args(["stop", "spooler", "/y"]).creation_flags(CREATE_NO_WINDOW).output();
+        if let Ok(entries) = fs::read_dir(Path::new(r"C:\Windows\System32\spool\PRINTERS")) {
+            let mut count = 0;
+            for entry in entries.flatten() {
+                if fs::remove_file(entry.path()).is_ok() {
+                    count += 1;
+                }
+            }
+            self.add_log(format!("    -> OK: {} file antrean dihapus", count), false);
+        }
+        let _ = Command::new("net").args(["start", "spooler"]).creation_flags(CREATE_NO_WINDOW).output();
+        self.add_log("    -> OK: Print Spooler berjalan kembali", false);
+    }
+
+    fn restart_spooler_saja(&mut self) {
+        self.add_log("[*] Merestart Print Spooler...", false);
+        let _ = Command::new("net").args(["stop", "spooler", "/y"]).creation_flags(CREATE_NO_WINDOW).output();
+        let _ = Command::new("net").args(["start", "spooler"]).creation_flags(CREATE_NO_WINDOW).output();
+        self.add_log("    -> OK: Print Spooler direstart", false);
+    }
+}
+
+impl eframe::App for ApAiOApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        egui::SidePanel::left("sidebar")
+            .exact_width(220.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .fill(egui::Color32::from_rgb(24, 27, 33))
+                    .inner_margin(egui::Margin::symmetric(14.0, 16.0)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("ApAiO")
+                        .size(24.0)
+                        .strong()
+                        .color(egui::Color32::from_rgb(96, 165, 250)),
+                );
+                ui.label(
+                    egui::RichText::new("Windows Utility Suite")
+                        .size(11.5)
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                );
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                ui.label(
+                    egui::RichText::new("MENU")
+                        .size(10.0)
+                        .color(egui::Color32::from_rgb(100, 116, 139)),
+                );
+                ui.add_space(4.0);
+
+                let nav_btn = |ui: &mut egui::Ui, label: &str, active: bool| {
+                    let text = if active {
+                        egui::RichText::new(label).strong().color(egui::Color32::WHITE)
+                    } else {
+                        egui::RichText::new(label).color(egui::Color32::from_rgb(203, 213, 225))
+                    };
+                    let fill = if active {
+                        egui::Color32::from_rgb(59, 130, 246)
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    let stroke = if active {
+                        egui::Stroke::NONE
+                    } else {
+                        egui::Stroke::NONE
+                    };
+                    ui.add_sized(
+                        [ui.available_width(), 34.0],
+                        egui::Button::new(text).fill(fill).stroke(stroke).rounding(8.0),
+                    )
+                };
+
+                if nav_btn(ui, "Sharing & Jaringan", self.page == Page::Sharing).clicked() {
+                    self.page = Page::Sharing;
+                }
+                if nav_btn(ui, &format!("Daftar Printer ({})", self.printers.len()), self.page == Page::Printers).clicked() {
+                    self.page = Page::Printers;
+                }
+                if nav_btn(ui, "Reset Printer & Panduan", self.page == Page::ResetGuide).clicked() {
+                    self.page = Page::ResetGuide;
+                }
+                if nav_btn(ui, "Diagnostik Hardware", self.page == Page::Hardware).clicked() {
+                    self.page = Page::Hardware;
+                    if !self.hardware.scanned {
+                        self.hardware = HardwareReport::scan();
+                    }
+                }
+                if nav_btn(ui, "Perawatan & Sistem", self.page == Page::Maintenance).clicked() {
+                    self.page = Page::Maintenance;
+                }
+                if nav_btn(ui, "Update Aplikasi", self.page == Page::Updates).clicked() {
+                    self.page = Page::Updates;
+                }
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("v{}", APP_VERSION))
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(100, 116, 139)),
+                    );
+                    ui.separator();
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::central_panel(&ctx.style())
+                    .fill(egui::Color32::from_rgb(18, 20, 24))
+                    .inner_margin(egui::Margin::symmetric(22.0, 18.0)),
+            )
+            .show(ctx, |ui| match self.page {
+                Page::Sharing => self.ui_sharing(ui),
+                Page::Printers => self.ui_printers(ui),
+                Page::ResetGuide => self.ui_reset_guide(ui),
+                Page::Hardware => self.ui_hardware(ui),
+                Page::Maintenance => self.ui_maintenance(ui),
+                Page::Updates => self.ui_updates(ui),
+            });
+
+        if self.show_restore_confirm {
+            egui::Window::new("Konfirmasi Restore Default")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("Hapus semua pengaturan Registry perbaikan dan kembalikan ke bawaan Windows?");
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("Ya, Kembalikan").color(egui::Color32::WHITE))
+                                    .fill(egui::Color32::from_rgb(220, 38, 38)),
+                            )
+                            .clicked()
+                        {
+                            self.show_restore_confirm = false;
+                            self.clear_logs();
+                            self.restore_defaults();
+                        }
+                        if ui.button("Batal").clicked() {
+                            self.show_restore_confirm = false;
+                        }
+                    });
+                });
+        }
+
+        if self.show_restart_confirm {
+            egui::Window::new("Konfirmasi Restart PC")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("Pastikan semua pekerjaan sudah disimpan. Restart komputer sekarang?");
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("Ya, Restart Sekarang").color(egui::Color32::WHITE))
+                                    .fill(egui::Color32::from_rgb(220, 38, 38)),
+                            )
+                            .clicked()
+                        {
+                            self.show_restart_confirm = false;
+                            let _ = Command::new("shutdown")
+                                .args(["/r", "/t", "3"])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .spawn();
+                        }
+                        if ui.button("Batal").clicked() {
+                            self.show_restart_confirm = false;
+                        }
+                    });
+                });
+        }
+    }
+}
+
+impl ApAiOApp {
+    fn status_row(ui: &mut egui::Ui, label: &str, ok: bool) {
+        ui.horizontal(|ui| {
+            let (badge, color) = if ok {
+                ("AMAN", egui::Color32::from_rgb(16, 185, 129))
+            } else {
+                ("PERLU FIX", egui::Color32::from_rgb(239, 68, 68))
+            };
+            ui.label(egui::RichText::new(badge).strong().color(color).size(11.0));
+            ui.label(egui::RichText::new(label).size(12.5).color(egui::Color32::from_rgb(226, 232, 240)));
+        });
+    }
+
+    fn card_frame(ui: &egui::Ui) -> egui::Frame {
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(30, 34, 42))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(44, 49, 60)))
+            .rounding(10.0)
+            .inner_margin(12.0)
+    }
+
+    fn ui_sharing(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Sharing Printer & Folder");
+        ui.label(
+            egui::RichText::new("Deteksi otomatis dan perbaikan error Windows 10 <-> Windows 11")
+                .color(egui::Color32::from_rgb(148, 163, 184)),
+        );
+        ui.add_space(6.0);
+
+        Self::card_frame(ui).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (title, color) = if self.status.all_ok() {
+                    ("Status Sistem: Semua Aman", egui::Color32::from_rgb(16, 185, 129))
+                } else {
+                    ("Status Sistem: Ada Pengaturan Belum Diperbaiki", egui::Color32::from_rgb(245, 158, 11))
+                };
+                ui.label(egui::RichText::new(title).strong().color(color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Cek Ulang Status").clicked() {
+                        self.rescan_status();
+                        self.add_log("[*] Status sistem dipindai ulang.", false);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            Self::status_row(ui, "Printer: Error 0x0000011b (RPC Privacy Level = 0)", self.status.fix_11b_ok);
+            Self::status_row(ui, "Printer: Error 0x00000709 (Point & Print Non-Admin)", self.status.fix_709_ok);
+            Self::status_row(ui, "Printer: Error 0x0000007c (RPC over Named Pipes)", self.status.fix_rpc_pipe_ok);
+            Self::status_row(ui, "Printer & Folder: Error 0x00000bcb (Guest Auth)", self.status.fix_guest_auth_ok);
+            Self::status_row(ui, "Folder: SMB Client Signing Opsional (Win 11 24H2+)", self.status.fix_smb_signing_ok);
+            Self::status_row(ui, "Folder: Layanan Network Discovery (FDResPub)", self.status.fix_discovery_ok);
+        });
+
+        let btn_all = egui::Button::new(
+            egui::RichText::new("FIX SEMUA (PRINTER + FOLDER SHARING)")
+                .size(14.0)
+                .strong()
+                .color(egui::Color32::WHITE),
+        )
+        .fill(egui::Color32::from_rgb(59, 130, 246))
+        .rounding(8.0)
+        .min_size(egui::vec2(ui.available_width(), 42.0));
+
+        if ui.add(btn_all).clicked() {
+            self.clear_logs();
+            self.fix_0x11b();
+            self.fix_0x709_dan_0x7c();
+            self.fix_0xbcb_dan_firewall();
+            self.fix_sharing_folder();
+            self.reset_spooler();
+            self.rescan_status();
+            self.add_log("[SELESAI] Semua perbaikan diterapkan! Restart PC jika perlu.", false);
+        }
+
+        ui.columns(2, |cols| {
+            if cols[0].add_sized([cols[0].available_width(), 34.0], egui::Button::new("Fix 0x0000011b (RPC)")).clicked() {
+                self.clear_logs();
+                self.fix_0x11b();
+                self.restart_spooler_saja();
+                self.rescan_status();
+            }
+            if cols[1].add_sized([cols[1].available_width(), 34.0], egui::Button::new("Fix 0x00000709 / 0x07c")).clicked() {
+                self.clear_logs();
+                self.fix_0x709_dan_0x7c();
+                self.restart_spooler_saja();
+                self.rescan_status();
+            }
+        });
+        ui.columns(2, |cols| {
+            if cols[0].add_sized([cols[0].available_width(), 34.0], egui::Button::new("Fix 0x00000bcb (Guest Auth)")).clicked() {
+                self.clear_logs();
+                self.fix_0xbcb_dan_firewall();
+                self.restart_spooler_saja();
+                self.rescan_status();
+            }
+            if cols[1].add_sized([cols[1].available_width(), 34.0], egui::Button::new("Reset Print Spooler")).clicked() {
+                self.clear_logs();
+                self.reset_spooler();
+            }
+        });
+        ui.columns(2, |cols| {
+            if cols[0].add_sized([cols[0].available_width(), 34.0], egui::Button::new("Fix Sharing Folder (SMB)")).clicked() {
+                self.clear_logs();
+                self.fix_sharing_folder();
+                self.rescan_status();
+            }
+            if cols[1]
+                .add_sized(
+                    [cols[1].available_width(), 34.0],
+                    egui::Button::new(egui::RichText::new("Restore Default").color(egui::Color32::from_rgb(254, 202, 202)))
+                        .fill(egui::Color32::from_rgb(80, 28, 32)),
+                )
+                .clicked()
+            {
+                self.show_restore_confirm = true;
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Log Status").strong().color(egui::Color32::from_rgb(148, 163, 184)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Bersihkan").clicked() {
+                    self.clear_logs();
+                }
+            });
+        });
+
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(14, 16, 20))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(44, 49, 60)))
+            .rounding(8.0)
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(150.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        for (line, is_err) in &self.logs {
+                            let color = if *is_err {
+                                egui::Color32::from_rgb(239, 68, 68)
+                            } else if line.contains("-> OK") || line.contains("[SELESAI]") {
+                                egui::Color32::from_rgb(16, 185, 129)
+                            } else {
+                                egui::Color32::from_rgb(203, 213, 225)
+                            };
+                            ui.label(egui::RichText::new(line).monospace().size(12.0).color(color));
+                        }
+                    });
+            });
+    }
+
+    fn ui_printers(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Daftar Printer Terpasang");
+        ui.horizontal(|ui| {
+            if ui.button("Segarkan Daftar").clicked() {
+                self.refresh_printers();
+            }
+            if ui.button("Reset Antrean & Spooler").clicked() {
+                self.full_reset_printer_spooler();
+            }
+            if ui.button("Buka Devices & Printers").clicked() {
+                let _ = Command::new("control").arg("printers").spawn();
+            }
+        });
+        ui.label(
+            egui::RichText::new(&self.printer_status_msg)
+                .color(egui::Color32::from_rgb(16, 185, 129))
+                .size(12.0),
+        );
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if self.printers.is_empty() {
+                ui.label(egui::RichText::new("Belum ada printer yang terdeteksi.").color(egui::Color32::from_rgb(148, 163, 184)));
+            } else {
+                for p in self.printers.clone() {
+                    Self::card_frame(ui).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(&p.name).strong().size(14.0));
+                                ui.label(
+                                    egui::RichText::new(format!("Driver: {}  |  Port: {}  |  Shared: {}", p.driver, p.port, p.shared))
+                                        .size(12.0)
+                                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                                );
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(egui::RichText::new("Hapus").color(egui::Color32::from_rgb(254, 202, 202)))
+                                            .fill(egui::Color32::from_rgb(80, 28, 32)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.remove_printer(&p.name);
+                                }
+                                if ui.button("Test Print").clicked() {
+                                    if Self::test_print(&p.name) {
+                                        self.printer_status_msg = format!("Perintah Test Print dikirim ke '{}'.", p.name);
+                                    } else {
+                                        self.printer_status_msg = format!("Gagal mengirim Test Print ke '{}'.", p.name);
+                                    }
+                                }
+                            });
+                        });
+                    });
+                }
+            }
+        });
+    }
+
+    fn ui_reset_guide(&mut self, ui: &mut egui::Ui) {
+        ui.heading("ApAiO Native Printer Resetter");
+        ui.label(
+            egui::RichText::new("Engine bawaan ApAiO (Win32 RAW USB API) — 100% tanpa aplikasi luar.")
+                .color(egui::Color32::from_rgb(148, 163, 184)),
+        );
+
+        Self::card_frame(ui).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(egui::RichText::new("1. Pilih Target Printer").strong());
+            if self.printers.is_empty() {
+                ui.label(
+                    egui::RichText::new("Tidak ada printer terdeteksi. Hubungkan USB & klik Segarkan.")
+                        .color(egui::Color32::from_rgb(245, 158, 11)),
+                );
+                if ui.button("Segarkan Daftar Printer").clicked() {
+                    self.refresh_printers();
+                }
+            } else {
+                if self.selected_printer_idx >= self.printers.len() {
+                    self.selected_printer_idx = 0;
+                }
+                let current_name = self.printers[self.selected_printer_idx].name.clone();
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_source("resetter_printer_pick")
+                        .width(360.0)
+                        .selected_text(&current_name)
+                        .show_ui(ui, |ui| {
+                            for (idx, p) in self.printers.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut self.selected_printer_idx,
+                                    idx,
+                                    format!("{} ({})", p.name, p.port),
+                                );
+                            }
+                        });
+                    if ui.button("Segarkan").clicked() {
+                        self.refresh_printers();
+                    }
+                });
+            }
+        });
+
+        ui.label(egui::RichText::new("2. Eksekusi Perintah Langsung").strong());
+
+        let selected_name = self
+            .printers
+            .get(self.selected_printer_idx)
+            .map(|p| p.name.clone());
+
+        ui.columns(2, |cols| {
+            if cols[0]
+                .add_sized([cols[0].available_width(), 38.0], egui::Button::new("Tes Koneksi USB RAW"))
+                .clicked()
+            {
+                if let Some(ref name) = selected_name {
+                    match resetter::cmd_test_usb_raw(name) {
+                        Ok(msg) => self.reset_guide_msg = msg,
+                        Err(e) => self.reset_guide_msg = format!("ERROR: {}", e),
+                    }
+                } else {
+                    self.reset_guide_msg = "Pilih printer terlebih dahulu.".to_string();
+                }
+            }
+            if cols[1]
+                .add_sized([cols[1].available_width(), 38.0], egui::Button::new("Reset Total Antrean & Spooler"))
+                .clicked()
+            {
+                self.full_reset_printer_spooler();
+            }
+        });
+
+        ui.columns(3, |cols| {
+            if cols[0]
+                .add_sized([cols[0].available_width(), 40.0], egui::Button::new("Epson: Soft Reset\n(ESC/P Initialize)"))
+                .clicked()
+            {
+                if let Some(ref name) = selected_name {
+                    match resetter::cmd_epson_soft_reset(name) {
+                        Ok(msg) => self.reset_guide_msg = msg,
+                        Err(e) => self.reset_guide_msg = format!("ERROR: {}", e),
+                    }
+                }
+            }
+            if cols[1]
+                .add_sized([cols[1].available_width(), 40.0], egui::Button::new("Epson: Head Cleaning\n(Via USB RAW)"))
+                .clicked()
+            {
+                if let Some(ref name) = selected_name {
+                    match resetter::cmd_epson_head_clean(name) {
+                        Ok(msg) => self.reset_guide_msg = msg,
+                        Err(e) => self.reset_guide_msg = format!("ERROR: {}", e),
+                    }
+                }
+            }
+            if cols[2]
+                .add_sized([cols[2].available_width(), 40.0], egui::Button::new("Universal Reset\n(Canon/HP/Brother)"))
+                .clicked()
+            {
+                if let Some(ref name) = selected_name {
+                    match resetter::cmd_universal_pjl_reset(name) {
+                        Ok(msg) => self.reset_guide_msg = msg,
+                        Err(e) => self.reset_guide_msg = format!("ERROR: {}", e),
+                    }
+                }
+            }
+        });
+
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(14, 16, 20))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(44, 49, 60)))
+            .rounding(8.0)
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let color = if self.reset_guide_msg.starts_with("ERROR") {
+                    egui::Color32::from_rgb(239, 68, 68)
+                } else {
+                    egui::Color32::from_rgb(16, 185, 129)
+                };
+                ui.label(egui::RichText::new(&self.reset_guide_msg).monospace().size(12.0).color(color));
+            });
+
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.selected_brand, PrinterBrand::Epson, "Epson (L-Series)");
+            ui.selectable_value(&mut self.selected_brand, PrinterBrand::Canon, "Canon (G / IP / MP)");
+            ui.selectable_value(&mut self.selected_brand, PrinterBrand::HpBrother, "HP & Brother");
+        });
+        ui.separator();
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            Self::card_frame(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                match self.selected_brand {
+                    PrinterBrand::Epson => {
+                        ui.label(egui::RichText::new("Catatan Epson L110 / L120 / L310 / L3110 / L3210:").strong());
+                        ui.label("• Gunakan tombol 'Epson: Soft Reset' atau 'Head Cleaning' di atas untuk perintah langsung.");
+                        ui.label("• Untuk reset penuh Waste Ink Pad Counter (EEPROM), tiap seri butuh kode alamat & key autentikasi khusus saat printer terhubung USB.");
+                    }
+                    PrinterBrand::Canon => {
+                        ui.label(egui::RichText::new("Masuk Service Mode Canon (IP2770 / MP237 / G1010 / G2010 / G3010):").strong());
+                        ui.label("1. Matikan printer (kabel listrik tetap tercolok).");
+                        ui.label("2. Tahan tombol STOP/RESET, lalu tekan & tahan tombol POWER.");
+                        ui.label("3. Lepas STOP/RESET (POWER tetap ditahan), lalu tekan STOP/RESET 5x.");
+                        ui.label("4. Lepas POWER — lampu hijau akan menyala diam (Service Mode aktif).");
+                    }
+                    PrinterBrand::HpBrother => {
+                        ui.label(egui::RichText::new("HP Cold Reset & Brother Maintenance Mode:").strong());
+                        ui.label("• HP: Cabut kabel power saat menyala -> tunggu 60 detik -> tahan POWER 15 detik -> colok kembali.");
+                        ui.label("• Brother DCP-T/MFC-T: Masuk Maintenance Mode -> ketik '80' -> cari 'PURGE' -> ketik '2783' -> ketik '99' untuk restart.");
+                    }
+                }
+            });
+        });
+    }
+
+    fn ui_hardware(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Diagnostik Hardware");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Pindai Ulang").clicked() {
+                    self.hardware = HardwareReport::scan();
+                }
+                if ui.button("Device Manager").clicked() {
+                    let _ = Command::new("cmd")
+                        .args(["/C", "start", "devmgmt.msc"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
+            });
+        });
+        ui.label(egui::RichText::new(&self.hardware.status_msg).color(egui::Color32::from_rgb(148, 163, 184)).size(12.0));
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            Self::card_frame(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(egui::RichText::new("Ringkasan Total Kapasitas").strong().size(14.0));
+                let total_tb = self.hardware.total_disk_gb as f32 / 1000.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Total RAM: {} GB", self.hardware.total_ram_gb))
+                            .strong()
+                            .color(egui::Color32::from_rgb(96, 165, 250)),
+                    );
+                    ui.label("   •   ");
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Total Penyimpanan: {} GB (~{:.2} TB)",
+                            self.hardware.total_disk_gb, total_tb
+                        ))
+                        .strong()
+                        .color(egui::Color32::from_rgb(96, 165, 250)),
+                    );
+                });
+            });
+
+            Self::card_frame(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(egui::RichText::new("Prosesor & Motherboard").strong().size(14.0));
+                ui.label(format!("CPU: {}", if self.hardware.cpu_name.is_empty() { "-" } else { &self.hardware.cpu_name }));
+                ui.label(format!("Motherboard: {}", if self.hardware.mobo_info.is_empty() { "-" } else { &self.hardware.mobo_info }));
+            });
+
+            Self::card_frame(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(egui::RichText::new("Ruang Drive / Partisi").strong().size(14.0));
+                if self.hardware.volumes.is_empty() {
+                    ui.label(egui::RichText::new("Data partisi tidak tersedia.").color(egui::Color32::from_rgb(148, 163, 184)));
+                } else {
+                    for v in &self.hardware.volumes {
+                        let used = (v.total_gb - v.free_gb).max(0.0);
+                        let pct = if v.total_gb > 0.0 { (used / v.total_gb) * 100.0 } else { 0.0 };
+                        ui.label(format!(
+                            "• Drive {} — Terpakai {:.1} GB / Total {:.1} GB ({:.0}%)  |  Kosong: {:.1} GB",
+                            v.letter, used, v.total_gb, pct, v.free_gb
+                        ));
+                    }
+                }
+            });
+
+            Self::card_frame(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(egui::RichText::new("Kesehatan Penyimpanan (SSD / HDD)").strong().size(14.0));
+                if self.hardware.disks.is_empty() {
+                    ui.label(egui::RichText::new("Tidak ada disk terdeteksi.").color(egui::Color32::from_rgb(148, 163, 184)));
+                } else {
+                    for d in &self.hardware.disks {
+                        ui.horizontal(|ui| {
+                            let (badge, color) = if d.health.eq_ignore_ascii_case("Healthy") {
+                                ("HEALTHY", egui::Color32::from_rgb(16, 185, 129))
+                            } else {
+                                ("PERINGATAN", egui::Color32::from_rgb(239, 68, 68))
+                            };
+                            ui.label(egui::RichText::new(badge).strong().color(color).size(11.0));
+                            ui.label(format!("{}  |  {}  |  {} GB", d.model, d.media_type, d.size_gb));
+                        });
+                    }
+                }
+            });
+
+            Self::card_frame(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Memori RAM ({} keping, Total {} GB)",
+                        self.hardware.ram_sticks.len(),
+                        self.hardware.total_ram_gb
+                    ))
+                    .strong()
+                    .size(14.0),
+                );
+                if self.hardware.ram_sticks.is_empty() {
+                    ui.label(egui::RichText::new("Data RAM tidak tersedia.").color(egui::Color32::from_rgb(148, 163, 184)));
+                } else {
+                    for r in &self.hardware.ram_sticks {
+                        ui.label(format!("• {} — {} GB @ {} ({})", r.slot, r.capacity_gb, r.speed_mhz, r.manufacturer));
+                    }
+                }
+            });
+
+            Self::card_frame(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(egui::RichText::new("Deteksi Driver Bermasalah").strong().size(14.0));
+                if self.hardware.driver_issues.is_empty() {
+                    ui.label(
+                        egui::RichText::new("AMAN — Tidak ada driver dengan status Error di Device Manager.")
+                            .color(egui::Color32::from_rgb(16, 185, 129)),
+                    );
+                } else {
+                    for issue in &self.hardware.driver_issues {
+                        ui.label(egui::RichText::new(format!("ERROR: {}", issue)).color(egui::Color32::from_rgb(239, 68, 68)));
+                    }
+                }
+            });
+
+            Self::card_frame(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Kesehatan Baterai (Laptop)").strong().size(14.0));
+                    if self.hardware.battery.present {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Buka Laporan HTML").clicked() {
+                                Self::open_battery_report_html();
+                            }
+                        });
+                    }
+                });
+
+                if !self.hardware.battery.present {
+                    ui.label(egui::RichText::new("Tidak ada baterai terdeteksi (PC Desktop).").color(egui::Color32::from_rgb(148, 163, 184)));
+                } else {
+                    let b = &self.hardware.battery;
+                    if b.health_pct > 0.0 {
+                        let (badge, color) = if b.health_pct >= 80.0 {
+                            ("SEHAT", egui::Color32::from_rgb(16, 185, 129))
+                        } else if b.health_pct >= 60.0 {
+                            ("MULAI MENURUN", egui::Color32::from_rgb(245, 158, 11))
+                        } else {
+                            ("PERLU GANTI", egui::Color32::from_rgb(239, 68, 68))
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(badge).strong().color(color));
+                            ui.label(egui::RichText::new(format!("Battery Health: {:.1}%", b.health_pct)).strong());
+                        });
+                        ui.label(format!("Kapasitas Penuh: {} mWh  |  Kapasitas Pabrik: {} mWh", b.full_mwh, b.design_mwh));
+                        ui.label(format!("Cycle Count: {} siklus", b.cycle_count));
+                    } else {
+                        ui.label(
+                            egui::RichText::new("Baterai terdeteksi, namun data kapasitas WMI tidak tersedia. Klik 'Buka Laporan HTML' untuk detail.")
+                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                        );
+                    }
+                }
+            });
+        });
+    }
+
+    fn ui_maintenance(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Perawatan & Sistem");
+        ui.label(egui::RichText::new("Pembersih cepat, perbaikan jaringan, dan pintasan Windows.").color(egui::Color32::from_rgb(148, 163, 184)));
+
+        Self::card_frame(ui).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(egui::RichText::new("Status").strong().color(egui::Color32::from_rgb(148, 163, 184)));
+            ui.label(egui::RichText::new(&self.maint_msg).color(egui::Color32::from_rgb(16, 185, 129)));
+        });
+
+        ui.columns(2, |cols| {
+            if cols[0].add_sized([cols[0].available_width(), 42.0], egui::Button::new("Bersihkan Sampah\n(Temp & Recycle Bin)")).clicked() {
+                self.clean_temp_files();
+            }
+            if cols[1].add_sized([cols[1].available_width(), 42.0], egui::Button::new("Flush DNS &\nReset Winsock Jaringan")).clicked() {
+                self.flush_dns_reset_net();
+            }
+        });
+
+        ui.columns(2, |cols| {
+            if cols[0].add_sized([cols[0].available_width(), 42.0], egui::Button::new("Cek Sistem Windows\n(SFC /scannow)")).clicked() {
+                let _ = Command::new("cmd").args(["/C", "start", "cmd", "/k", "sfc /scannow"]).spawn();
+                self.maint_msg = "Jendela SFC /scannow dibuka. Tunggu hingga 100% selesai.".to_string();
+            }
+            if cols[1].add_sized([cols[1].available_width(), 42.0], egui::Button::new("Perbaiki Image Windows\n(DISM RestoreHealth)")).clicked() {
+                let _ = Command::new("cmd").args(["/C", "start", "cmd", "/k", "DISM /Online /Cleanup-Image /RestoreHealth"]).spawn();
+                self.maint_msg = "Jendela DISM RestoreHealth dibuka.".to_string();
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("Pintasan Cepat Windows").strong());
+
+        ui.columns(4, |cols| {
+            if cols[0].add_sized([cols[0].available_width(), 34.0], egui::Button::new("Task Manager")).clicked() {
+                let _ = Command::new("taskmgr").spawn();
+            }
+            if cols[1].add_sized([cols[1].available_width(), 34.0], egui::Button::new("Services")).clicked() {
+                let _ = Command::new("cmd").args(["/C", "start", "services.msc"]).creation_flags(CREATE_NO_WINDOW).spawn();
+            }
+            if cols[2].add_sized([cols[2].available_width(), 34.0], egui::Button::new("Control Panel")).clicked() {
+                let _ = Command::new("control").spawn();
+            }
+            if cols[3].add_sized([cols[3].available_width(), 34.0], egui::Button::new("System Info")).clicked() {
+                let _ = Command::new("msinfo32").spawn();
+            }
+        });
+
+        ui.add_space(6.0);
+        let btn_restart = egui::Button::new(
+            egui::RichText::new("Restart Komputer Sekarang").color(egui::Color32::from_rgb(254, 202, 202)).strong(),
+        )
+        .fill(egui::Color32::from_rgb(80, 28, 32))
+        .min_size(egui::vec2(ui.available_width(), 38.0));
+
+        if ui.add(btn_restart).clicked() {
+            self.show_restart_confirm = true;
+        }
+    }
+
+    fn ui_updates(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Update Aplikasi");
+        Self::card_frame(ui).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(egui::RichText::new(format!("ApAiO Versi v{}", APP_VERSION)).strong().size(16.0));
+            let msg_color = if self.update_available {
+                egui::Color32::from_rgb(245, 158, 11)
+            } else {
+                egui::Color32::from_rgb(16, 185, 129)
+            };
+            ui.label(egui::RichText::new(&self.update_msg).color(msg_color));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cek Update Sekarang").clicked() {
+                    self.check_github_update();
+                }
+                if let Some(exe_url) = self.update_exe_url.clone() {
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("Download & Install Update").color(egui::Color32::WHITE).strong())
+                                .fill(egui::Color32::from_rgb(59, 130, 246)),
+                        )
+                        .clicked()
+                    {
+                        self.update_msg = "Mengunduh update, aplikasi akan restart otomatis...".to_string();
+                        self.download_and_install_update(&exe_url);
+                    }
+                }
+                if let Some(url) = self.update_url.clone() {
+                    if ui.button("Buka Halaman Rilis").clicked() {
+                        let _ = Command::new("cmd")
+                            .args(["/C", "start", "", &url])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .spawn();
+                    }
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("Catatan Pembaruan (Changelog)").strong());
+        Self::card_frame(ui).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label("• v1.0.0 — Tema Modern Minimalis (Fluent Dark), Engine Native USB RAW (src/resetter.rs), & Auto-Release GitHub Actions.");
+            ui.label("• v0.9.0 — Menu Reset Printer & Panduan + Auto-Update langsung dari aplikasi.");
+            ui.label("• v0.8.0 — Ringkasan Total Kapasitas (RAM, Penyimpanan, & Drive C/D).");
+            ui.label("• v0.7.0 — Menu Perawatan & Sistem (Temp Cleaner, Flush DNS/Winsock, SFC, DISM, Restart PC).");
+        });
+    }
+}

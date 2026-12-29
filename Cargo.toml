@@ -1,0 +1,11 @@
+[package]
+name = "ApAiO"
+version = "1.0.1"
+edition = "2021"
+
+[dependencies]
+eframe = "0.27"
+winreg = "0.52"
+
+[build-dependencies]
+winres = "0.1"
