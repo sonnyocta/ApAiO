@@ -11,7 +11,7 @@ use winreg::enums::*;
 use winreg::RegKey;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-const APP_VERSION: &str = "1.0.2";
+const APP_VERSION: &str = "1.0.3";
 
 fn load_app_icon() -> egui::IconData {
     let icon_bytes = include_bytes!("../icon.png");
@@ -644,16 +644,13 @@ try {
     fn download_and_install_update(&mut self, exe_url: &str) {
         if let Ok(current_exe) = std::env::current_exe() {
             let new_exe = current_exe.with_file_name("ApAiO_new.exe");
-            let bat_path = std::env::temp_dir().join("apaio_updater.bat");
-            let exe_dir = current_exe
-                .parent()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
+            let current_str = current_exe.to_string_lossy().replace('\'', "''");
+            let new_str = new_exe.to_string_lossy().replace('\'', "''");
+            let url_str = exe_url.replace('\'', "''");
 
             let dl_cmd = format!(
                 "Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing",
-                exe_url,
-                new_exe.to_string_lossy()
+                url_str, new_str
             );
             let res = Command::new("powershell")
                 .args(["-NoProfile", "-Command", &dl_cmd])
@@ -662,24 +659,15 @@ try {
 
             if let Ok(out) = res {
                 if out.status.success() && new_exe.exists() {
-                    let bat_content = format!(
-                        "@echo off\r\n\
-                        timeout /t 2 /nobreak >nul\r\n\
-                        move /Y \"{}\" \"{}\"\r\n\
-                        start \"\" /D \"{}\" \"{}\"\r\n\
-                        (goto) 2>nul & del \"%~f0\"\r\n",
-                        new_exe.to_string_lossy(),
-                        current_exe.to_string_lossy(),
-                        exe_dir,
-                        current_exe.to_string_lossy()
+                    let swap_cmd = format!(
+                        "Start-Sleep -Seconds 2; Move-Item -Force -Path '{}' -Destination '{}'; Start-Process -FilePath '{}'",
+                        new_str, current_str, current_str
                     );
-                    if fs::write(&bat_path, bat_content).is_ok() {
-                        let _ = Command::new("cmd")
-                            .args(["/C", "start", "", "/min", &bat_path.to_string_lossy()])
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .spawn();
-                        std::process::exit(0);
-                    }
+                    let _ = Command::new("powershell")
+                        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &swap_cmd])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                    std::process::exit(0);
                 }
             }
         }
