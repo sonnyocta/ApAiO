@@ -1,0 +1,79 @@
+[
+  {
+    "brand": "Epson",
+    "model": "Epson L120",
+    "arch": "All OS",
+    "type": "page",
+    "url": "https://www.epson.co.id/Support/Printers/Single-Function/L-Series/Epson-L120/s/SPT_C11CD76401"
+  },
+  {
+    "brand": "Epson",
+    "model": "Epson L3110",
+    "arch": "All OS",
+    "type": "page",
+    "url": "https://www.epson.co.id/Support/Printers/All-In-One/L-Series/Epson-L3110/s/SPT_C11CG87501"
+  },
+  {
+    "brand": "Epson",
+    "model": "Epson L3210",
+    "arch": "All OS",
+    "type": "page",
+    "url": "https://www.epson.co.id/Support/Printers/All-In-One/L-Series/Epson-L3210/s/SPT_C11CJ68501"
+  },
+  {
+    "brand": "Epson",
+    "model": "Epson L3250",
+    "arch": "All OS",
+    "type": "page",
+    "url": "https://www.epson.co.id/Support/Printers/All-In-One/L-Series/Epson-L3250/s/SPT_C11CJ67503"
+  },
+  {
+    "brand": "Canon",
+    "model": "Canon PIXMA G2010",
+    "arch": "All OS",
+    "type": "page",
+    "url": "https://id.canon/id/support/PIXMA%20G2010/model"
+  },
+  {
+    "brand": "Canon",
+    "model": "Canon PIXMA G2020",
+    "arch": "All OS",
+    "type": "page",
+    "url": "https://id.canon/id/support/PIXMA%20G2020/model"
+  },
+  {
+    "brand": "Canon",
+    "model": "Canon PIXMA iP2770",
+    "arch": "All OS",
+    "type": "page",
+    "url": "https://id.canon/id/support/PIXMA%20iP2770/model"
+  },
+  {
+    "brand": "Canon",
+    "model": "Canon PIXMA MP287",
+    "arch": "All OS",
+    "type": "page",
+    "url": "https://id.canon/id/support/PIXMA%20MP287/model"
+  },
+  {
+    "brand": "HP",
+    "model": "HP Smart Tank 515 / 520 / 580",
+    "arch": "All OS",
+    "type": "page",
+    "url": "https://support.hp.com/id-id/drivers/printers"
+  },
+  {
+    "brand": "HP",
+    "model": "HP DeskJet 2135 / 2335 / 2775",
+    "arch": "All OS",
+    "type": "page",
+    "url": "https://support.hp.com/id-id/drivers/printers"
+  },
+  {
+    "brand": "Brother",
+    "model": "Brother DCP-T220 / T420W / T720DW",
+    "arch": "All OS",
+    "type": "page",
+    "url": "https://support.brother.com/g/b/productsearch.aspx?c=id&lang=en"
+  }
+]

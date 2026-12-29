@@ -1,7 +1,8 @@
 #![windows_subsystem = "windows"]
 
 mod resetter;
-
+mod drivers;
+use drivers::{DriversState, LinkStatus};
 use eframe::egui;
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -91,6 +92,7 @@ enum Page {
     Sharing,
     Printers,
     ResetGuide,
+    Drivers,
     Hardware,
     Maintenance,
     Updates,
@@ -412,6 +414,7 @@ struct ApAiOApp {
     printers: Vec<PrinterInfo>,
     printer_status_msg: String,
     reset_guide_msg: String,
+    drivers_state: DriversState,
     hardware: HardwareReport,
     maint_msg: String,
     show_restore_confirm: bool,
@@ -430,13 +433,14 @@ impl Default for ApAiOApp {
             selected_printer_idx: 0,
             status: StatusCheck::scan(),
             logs: vec![(
-                "ApAiO v1.0.0 siap. Engine Native USB RAW aktif.".to_string(),
+                format!("ApAiO v{} siap. Engine Native USB RAW aktif.", APP_VERSION),
                 false,
             )],
             printers: Vec::new(),
             printer_status_msg: String::new(),
             reset_guide_msg: "Siap mengirim perintah langsung ke printer (Pure ApAiO Engine)."
                 .to_string(),
+            drivers_state: DriversState::default(),
             hardware: HardwareReport::default(),
             maint_msg: "Pilih tindakan perawatan sistem di bawah ini.".to_string(),
             show_restore_confirm: false,
@@ -828,6 +832,19 @@ try {
 
 impl eframe::App for ApAiOApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Memastikan UI otomatis refresh saat background thread mengecek status link driver
+        if self.page == Page::Drivers {
+            let is_checking = self
+                .drivers_state
+                .statuses
+                .lock()
+                .map(|m| m.values().any(|s| *s == LinkStatus::Checking))
+                .unwrap_or(false);
+            if is_checking {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
+
         egui::SidePanel::left("sidebar")
             .exact_width(220.0)
             .resizable(false)
@@ -870,14 +887,9 @@ impl eframe::App for ApAiOApp {
                     } else {
                         egui::Color32::TRANSPARENT
                     };
-                    let stroke = if active {
-                        egui::Stroke::NONE
-                    } else {
-                        egui::Stroke::NONE
-                    };
                     ui.add_sized(
                         [ui.available_width(), 34.0],
-                        egui::Button::new(text).fill(fill).stroke(stroke).rounding(8.0),
+                        egui::Button::new(text).fill(fill).stroke(egui::Stroke::NONE).rounding(8.0),
                     )
                 };
 
@@ -889,6 +901,12 @@ impl eframe::App for ApAiOApp {
                 }
                 if nav_btn(ui, "Reset Printer & Panduan", self.page == Page::ResetGuide).clicked() {
                     self.page = Page::ResetGuide;
+                }
+                if nav_btn(ui, "Download Driver", self.page == Page::Drivers).clicked() {
+                    self.page = Page::Drivers;
+                    if self.drivers_state.entries.is_empty() {
+                        self.drivers_state.fetch_drivers();
+                    }
                 }
                 if nav_btn(ui, "Diagnostik Hardware", self.page == Page::Hardware).clicked() {
                     self.page = Page::Hardware;
@@ -923,6 +941,7 @@ impl eframe::App for ApAiOApp {
                 Page::Sharing => self.ui_sharing(ui),
                 Page::Printers => self.ui_printers(ui),
                 Page::ResetGuide => self.ui_reset_guide(ui),
+                Page::Drivers => self.ui_drivers(ui),
                 Page::Hardware => self.ui_hardware(ui),
                 Page::Maintenance => self.ui_maintenance(ui),
                 Page::Updates => self.ui_updates(ui),
@@ -1005,6 +1024,170 @@ impl ApAiOApp {
             .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(44, 49, 60)))
             .rounding(10.0)
             .inner_margin(12.0)
+    }
+
+    fn ui_drivers(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Download Driver Printer Official");
+        ui.label(
+            egui::RichText::new("Daftar diambil langsung dari drivers.json di GitHub dengan deteksi status ONLINE / OFFLINE.")
+                .color(egui::Color32::from_rgb(148, 163, 184)),
+        );
+        ui.add_space(6.0);
+
+        Self::card_frame(ui).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if ui.button("Muat Ulang Daftar").clicked() {
+                    self.drivers_state.fetch_drivers();
+                }
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("Cek Status Semua Link").color(egui::Color32::WHITE))
+                            .fill(egui::Color32::from_rgb(59, 130, 246)),
+                    )
+                    .clicked()
+                {
+                    self.drivers_state.check_all_links();
+                }
+                ui.add_space(8.0);
+                ui.label("Cari:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.drivers_state.search_query)
+                        .hint_text("Contoh: L3210, G2010...")
+                        .desired_width(180.0),
+                );
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                for brand in ["Semua", "Epson", "Canon", "HP", "Brother"] {
+                    if ui
+                        .selectable_label(self.drivers_state.selected_brand == brand, brand)
+                        .clicked()
+                    {
+                        self.drivers_state.selected_brand = brand.to_string();
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(&self.drivers_state.status_msg)
+                    .size(12.0)
+                    .color(egui::Color32::from_rgb(16, 185, 129)),
+            );
+        });
+
+        let query = self.drivers_state.search_query.to_lowercase();
+        let brand_filter = self.drivers_state.selected_brand.clone();
+        let statuses = self.drivers_state.statuses.lock().unwrap().clone();
+        let entries = self.drivers_state.entries.clone();
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if entries.is_empty() {
+                ui.label(
+                    egui::RichText::new("Daftar driver kosong. Pastikan file drivers.json sudah ada di repository GitHub lalu klik 'Muat Ulang Daftar'.")
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                );
+                return;
+            }
+
+            let mut shown = 0usize;
+            for entry in &entries {
+                if brand_filter != "Semua" && !entry.brand.eq_ignore_ascii_case(&brand_filter) {
+                    continue;
+                }
+                if !query.is_empty() && !entry.model.to_lowercase().contains(&query) {
+                    continue;
+                }
+                shown += 1;
+
+                Self::card_frame(ui).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                match statuses.get(&entry.url).unwrap_or(&LinkStatus::Unknown) {
+                                    LinkStatus::Online => {
+                                        ui.label(
+                                            egui::RichText::new("● ONLINE")
+                                                .strong()
+                                                .size(11.0)
+                                                .color(egui::Color32::from_rgb(16, 185, 129)),
+                                        );
+                                    }
+                                    LinkStatus::Offline(reason) => {
+                                        ui.label(
+                                            egui::RichText::new(format!("● OFFLINE ({})", reason))
+                                                .strong()
+                                                .size(11.0)
+                                                .color(egui::Color32::from_rgb(239, 68, 68)),
+                                        );
+                                    }
+                                    LinkStatus::Checking => {
+                                        ui.label(
+                                            egui::RichText::new("● CEK...")
+                                                .strong()
+                                                .size(11.0)
+                                                .color(egui::Color32::from_rgb(245, 158, 11)),
+                                        );
+                                    }
+                                    LinkStatus::Unknown => {
+                                        ui.label(
+                                            egui::RichText::new("● BELUM DICEK")
+                                                .strong()
+                                                .size(11.0)
+                                                .color(egui::Color32::from_rgb(100, 116, 139)),
+                                        );
+                                    }
+                                }
+                                ui.label(egui::RichText::new(&entry.model).strong().size(14.0));
+                            });
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Merek: {}  |  Arsitektur: {}  |  Tipe: {}",
+                                    entry.brand,
+                                    entry.arch,
+                                    if entry.link_type == "direct" {
+                                        "Direct Installer (.exe)"
+                                    } else {
+                                        "Halaman Resmi"
+                                    }
+                                ))
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                            );
+                        });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if entry.link_type == "direct" {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Download & Install")
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_rgb(59, 130, 246)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.drivers_state.download_and_run(&entry.model, &entry.url);
+                                }
+                            } else if ui.button("Buka Halaman Resmi").clicked() {
+                                self.drivers_state.open_in_browser(&entry.url);
+                            }
+                        });
+                    });
+                });
+            }
+
+            if shown == 0 {
+                ui.label(
+                    egui::RichText::new("Tidak ada driver yang cocok dengan pencarian / filter merek.")
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                );
+            }
+        });
     }
 
     fn ui_sharing(&mut self, ui: &mut egui::Ui) {
@@ -1619,6 +1802,7 @@ impl ApAiOApp {
         ui.label(egui::RichText::new("Catatan Pembaruan (Changelog)").strong());
         Self::card_frame(ui).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            ui.label("• v1.0.7 — Menu Download Driver Printer Official + deteksi status ONLINE/OFFLINE otomatis.");
             ui.label("• v1.0.0 — Tema Modern Minimalis (Fluent Dark), Engine Native USB RAW (src/resetter.rs), & Auto-Release GitHub Actions.");
             ui.label("• v0.9.0 — Menu Reset Printer & Panduan + Auto-Update langsung dari aplikasi.");
             ui.label("• v0.8.0 — Ringkasan Total Kapasitas (RAM, Penyimpanan, & Drive C/D).");
