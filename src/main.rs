@@ -2,7 +2,9 @@
 
 mod resetter;
 mod drivers;
+mod tools;
 use drivers::{DriversState, LinkStatus};
+use tools::ToolsState;
 use eframe::egui;
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -93,6 +95,7 @@ enum Page {
     Printers,
     ResetGuide,
     Drivers,
+    Tools,
     Hardware,
     Maintenance,
     Updates,
@@ -415,6 +418,7 @@ struct ApAiOApp {
     printer_status_msg: String,
     reset_guide_msg: String,
     drivers_state: DriversState,
+    tools_state: ToolsState,
     hardware: HardwareReport,
     maint_msg: String,
     show_restore_confirm: bool,
@@ -441,6 +445,7 @@ impl Default for ApAiOApp {
             reset_guide_msg: "Siap mengirim perintah langsung ke printer (Pure ApAiO Engine)."
                 .to_string(),
             drivers_state: DriversState::default(),
+            tools_state: ToolsState::default(),
             hardware: HardwareReport::default(),
             maint_msg: "Pilih tindakan perawatan sistem di bawah ini.".to_string(),
             show_restore_confirm: false,
@@ -845,6 +850,14 @@ impl eframe::App for ApAiOApp {
             }
         }
 
+        // Memastikan UI otomatis refresh saat background thread memindai jaringan LAN
+        if self.page == Page::Tools {
+            let scanning = *self.tools_state.is_scanning_net.lock().unwrap();
+            if scanning {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+
         egui::SidePanel::left("sidebar")
             .exact_width(220.0)
             .resizable(false)
@@ -908,6 +921,12 @@ impl eframe::App for ApAiOApp {
                         self.drivers_state.fetch_drivers();
                     }
                 }
+                if nav_btn(ui, "Alat Teknisi", self.page == Page::Tools).clicked() {
+                    self.page = Page::Tools;
+                    if !self.tools_state.license.scanned {
+                        self.tools_state.check_windows_license();
+                    }
+                }
                 if nav_btn(ui, "Diagnostik Hardware", self.page == Page::Hardware).clicked() {
                     self.page = Page::Hardware;
                     if !self.hardware.scanned {
@@ -942,6 +961,7 @@ impl eframe::App for ApAiOApp {
                 Page::Printers => self.ui_printers(ui),
                 Page::ResetGuide => self.ui_reset_guide(ui),
                 Page::Drivers => self.ui_drivers(ui),
+                Page::Tools => self.ui_tools(ui),
                 Page::Hardware => self.ui_hardware(ui),
                 Page::Maintenance => self.ui_maintenance(ui),
                 Page::Updates => self.ui_updates(ui),
@@ -1024,6 +1044,146 @@ impl ApAiOApp {
             .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(44, 49, 60)))
             .rounding(10.0)
             .inner_margin(12.0)
+    }
+
+    fn ui_tools(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Alat Teknisi (Network, Backup & Lisensi)");
+        ui.label(
+            egui::RichText::new("Utilitas mandiri tanpa aplikasi pihak ketiga.")
+                .color(egui::Color32::from_rgb(148, 163, 184)),
+        );
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // 1. Info Lisensi Windows
+            Self::card_frame(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Info Lisensi & Aktivasi Windows").strong().size(14.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Activation Settings").clicked() {
+                            let _ = Command::new("cmd")
+                                .args(["/C", "start", "ms-settings:activation"])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .spawn();
+                        }
+                        if ui.small_button("Cek Ulang").clicked() {
+                            self.tools_state.check_windows_license();
+                        }
+                    });
+                });
+                let lic = &self.tools_state.license;
+                ui.label(format!("Edisi: {}", lic.edition));
+                ui.label(
+                    egui::RichText::new(format!("Status: {}", lic.status)).color(
+                        if lic.status.contains("AKTIF") {
+                            egui::Color32::from_rgb(16, 185, 129)
+                        } else {
+                            egui::Color32::from_rgb(245, 158, 11)
+                        },
+                    ),
+                );
+                ui.label(format!("OEM Key BIOS: {}", lic.oem_key));
+            });
+
+            // 2. Backup & Restore Driver Printer
+            Self::card_frame(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(egui::RichText::new("Backup & Restore Driver Printer").strong().size(14.0));
+                ui.horizontal(|ui| {
+                    ui.label("Folder:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.tools_state.backup_folder)
+                            .desired_width(380.0),
+                    );
+                    if ui.button("Buka").clicked() {
+                        self.tools_state.open_backup_folder();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("Backup Semua Driver").color(egui::Color32::WHITE))
+                                .fill(egui::Color32::from_rgb(59, 130, 246)),
+                        )
+                        .clicked()
+                    {
+                        self.tools_state.backup_drivers();
+                    }
+                    if ui.button("Restore Driver dari Folder").clicked() {
+                        self.tools_state.restore_drivers();
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(&self.tools_state.driver_msg)
+                        .size(12.0)
+                        .color(egui::Color32::from_rgb(16, 185, 129)),
+                );
+            });
+
+            // 3. Scanner IP & Port Jaringan
+            Self::card_frame(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(egui::RichText::new("Scanner IP Printer & Sharing (LAN)").strong().size(14.0));
+                let is_scanning = *self.tools_state.is_scanning_net.lock().unwrap();
+                ui.horizontal(|ui| {
+                    ui.label("Subnet:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.tools_state.subnet_prefix)
+                            .desired_width(120.0),
+                    );
+                    ui.label(".1 - .254");
+                    if ui
+                        .add_enabled(
+                            !is_scanning,
+                            egui::Button::new(if is_scanning {
+                                "Sedang Memindai..."
+                            } else {
+                                "Mulai Scan Jaringan"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.tools_state.start_network_scan();
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(&self.tools_state.net_msg)
+                        .size(12.0)
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                );
+
+                let devices = self.tools_state.devices.lock().unwrap().clone();
+                if !devices.is_empty() {
+                    ui.add_space(4.0);
+                    for d in devices {
+                        ui.horizontal(|ui| {
+                            ui.strong(&d.ip);
+                            if d.port_9100 {
+                                ui.colored_label(egui::Color32::from_rgb(16, 185, 129), "[9100 Printer]");
+                            }
+                            if d.port_445 {
+                                ui.colored_label(egui::Color32::from_rgb(96, 165, 250), "[445 Sharing]");
+                            }
+                            if d.port_80 {
+                                if ui.small_button("Web Admin").clicked() {
+                                    let url = format!("http://{}", d.ip);
+                                    let _ = Command::new("cmd")
+                                        .args(["/C", "start", "", &url])
+                                        .creation_flags(CREATE_NO_WINDOW)
+                                        .spawn();
+                                }
+                            }
+                            if d.port_445 {
+                                if ui.small_button("Buka Sharing").clicked() {
+                                    let path = format!(r"\\{}", d.ip);
+                                    let _ = Command::new("explorer").arg(path).spawn();
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        });
     }
 
     fn ui_drivers(&mut self, ui: &mut egui::Ui) {
@@ -1802,6 +1962,7 @@ impl ApAiOApp {
         ui.label(egui::RichText::new("Catatan Pembaruan (Changelog)").strong());
         Self::card_frame(ui).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            ui.label("• v1.0.8 — Menu Alat Teknisi: Info Lisensi Windows, Backup/Restore Driver, & Scanner IP LAN.");
             ui.label("• v1.0.7 — Menu Download Driver Printer Official + deteksi status ONLINE/OFFLINE otomatis.");
             ui.label("• v1.0.0 — Tema Modern Minimalis (Fluent Dark), Engine Native USB RAW (src/resetter.rs), & Auto-Release GitHub Actions.");
             ui.label("• v0.9.0 — Menu Reset Printer & Panduan + Auto-Update langsung dari aplikasi.");
