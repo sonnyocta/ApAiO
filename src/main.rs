@@ -11,7 +11,7 @@ use winreg::enums::*;
 use winreg::RegKey;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-const APP_VERSION: &str = "1.0.3";
+const APP_VERSION: &str = "1.0.4";
 
 fn load_app_icon() -> egui::IconData {
     let icon_bytes = include_bytes!("../icon.png");
