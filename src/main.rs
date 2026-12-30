@@ -1,15 +1,18 @@
 #![windows_subsystem = "windows"]
 
-mod resetter;
 mod drivers;
+mod resetter;
+mod startup;
 mod tools;
+
 use drivers::{DriversState, LinkStatus};
-use tools::ToolsState;
 use eframe::egui;
+use startup::StartupState;
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+use tools::ToolsState;
 use winreg::enums::*;
 use winreg::RegKey;
 
@@ -96,6 +99,7 @@ enum Page {
     ResetGuide,
     Drivers,
     Tools,
+    Startup,
     Hardware,
     Maintenance,
     Updates,
@@ -411,6 +415,7 @@ impl StatusCheck {
 struct ApAiOApp {
     page: Page,
     selected_brand: PrinterBrand,
+    startup_state: StartupState,
     selected_printer_idx: usize,
     status: StatusCheck,
     logs: Vec<(String, bool)>,
@@ -434,6 +439,7 @@ impl Default for ApAiOApp {
         let mut app = Self {
             page: Page::Sharing,
             selected_brand: PrinterBrand::Epson,
+            startup_state: StartupState::default(),
             selected_printer_idx: 0,
             status: StatusCheck::scan(),
             logs: vec![(
@@ -592,6 +598,42 @@ impl ApAiOApp {
             .output();
         self.maint_msg =
             "Flush DNS & Reset Winsock selesai. Disarankan restart PC jika jaringan masih bermasalah."
+                .to_string();
+    }
+
+    fn reset_windows_update(&mut self) {
+        let _ = Command::new("net")
+            .args(["stop", "wuauserv", "/y"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = Command::new("net")
+            .args(["stop", "bits", "/y"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = Command::new("cmd")
+            .args(["/C", r"rd /s /q C:\Windows\SoftwareDistribution"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = Command::new("net")
+            .args(["start", "bits"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = Command::new("net")
+            .args(["start", "wuauserv"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        self.maint_msg =
+            "Cache Windows Update berhasil direset & layanan dijalankan ulang.".to_string();
+    }
+
+    fn reset_dhcp_ip(&mut self) {
+        let ps = "Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { Set-NetIPInterface -InterfaceIndex $_.ifIndex -Dhcp Enabled -ErrorAction SilentlyContinue; Set-DnsClientServerAddress -InterfaceIndex $_.ifIndex -ResetServerAddresses -ErrorAction SilentlyContinue }";
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-Command", ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        self.maint_msg =
+            "Semua adapter aktif (LAN/WiFi) berhasil dikembalikan ke IP & DNS Otomatis (DHCP)."
                 .to_string();
     }
 
@@ -837,7 +879,6 @@ try {
 
 impl eframe::App for ApAiOApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Memastikan UI otomatis refresh saat background thread mengecek status link driver
         if self.page == Page::Drivers {
             let is_checking = self
                 .drivers_state
@@ -848,9 +889,11 @@ impl eframe::App for ApAiOApp {
             if is_checking {
                 ctx.request_repaint_after(std::time::Duration::from_millis(200));
             }
+            if self.drivers_state.download_status.lock().unwrap().is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
         }
 
-        // Memastikan UI otomatis refresh saat background thread memindai jaringan LAN
         if self.page == Page::Tools {
             let scanning = *self.tools_state.is_scanning_net.lock().unwrap();
             if scanning {
@@ -927,6 +970,12 @@ impl eframe::App for ApAiOApp {
                         self.tools_state.check_windows_license();
                     }
                 }
+                if nav_btn(ui, "Startup Apps", self.page == Page::Startup).clicked() {
+                    self.page = Page::Startup;
+                    if self.startup_state.items.is_empty() {
+                        self.startup_state.refresh();
+                    }
+                }
                 if nav_btn(ui, "Diagnostik Hardware", self.page == Page::Hardware).clicked() {
                     self.page = Page::Hardware;
                     if !self.hardware.scanned {
@@ -962,6 +1011,7 @@ impl eframe::App for ApAiOApp {
                 Page::ResetGuide => self.ui_reset_guide(ui),
                 Page::Drivers => self.ui_drivers(ui),
                 Page::Tools => self.ui_tools(ui),
+                Page::Startup => self.ui_startup(ui),
                 Page::Hardware => self.ui_hardware(ui),
                 Page::Maintenance => self.ui_maintenance(ui),
                 Page::Updates => self.ui_updates(ui),
@@ -1046,6 +1096,63 @@ impl ApAiOApp {
             .inner_margin(12.0)
     }
 
+    fn ui_startup(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Manajemen Startup Apps");
+        ui.label(
+            egui::RichText::new("Nonaktifkan atau hapus aplikasi yang otomatis berjalan saat Windows menyala.")
+                .color(egui::Color32::from_rgb(148, 163, 184)),
+        );
+
+        Self::card_frame(ui).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if ui.button("Muat Ulang Daftar").clicked() {
+                    self.startup_state.refresh();
+                }
+                if ui.button("Buka Task Manager Startup").clicked() {
+                    self.startup_state.open_taskmgr_startup();
+                }
+            });
+            ui.label(
+                egui::RichText::new(&self.startup_state.msg)
+                    .size(12.0)
+                    .color(egui::Color32::from_rgb(16, 185, 129)),
+            );
+        });
+
+        let items = self.startup_state.items.clone();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for item in &items {
+                Self::card_frame(ui).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(&item.name).strong().size(13.5));
+                            ui.label(
+                                egui::RichText::new(format!("[{}]  {}", item.scope, item.command))
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(148, 163, 184)),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Hapus").color(egui::Color32::from_rgb(254, 202, 202)),
+                                    )
+                                    .fill(egui::Color32::from_rgb(80, 28, 32)),
+                                )
+                                .clicked()
+                            {
+                                self.startup_state.remove_item(item);
+                            }
+                        });
+                    });
+                });
+            }
+        });
+    }
+
     fn ui_tools(&mut self, ui: &mut egui::Ui) {
         ui.heading("Alat Teknisi (Network, Backup & Lisensi)");
         ui.label(
@@ -1054,7 +1161,6 @@ impl ApAiOApp {
         );
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // 1. Info Lisensi Windows
             Self::card_frame(ui).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -1085,7 +1191,6 @@ impl ApAiOApp {
                 ui.label(format!("OEM Key BIOS: {}", lic.oem_key));
             });
 
-            // 2. Backup & Restore Driver Printer
             Self::card_frame(ui).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(egui::RichText::new("Backup & Restore Driver Printer").strong().size(14.0));
@@ -1120,7 +1225,6 @@ impl ApAiOApp {
                 );
             });
 
-            // 3. Scanner IP & Port Jaringan
             Self::card_frame(ui).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(egui::RichText::new("Scanner IP Printer & Sharing (LAN)").strong().size(14.0));
@@ -1236,6 +1340,19 @@ impl ApAiOApp {
                     .size(12.0)
                     .color(egui::Color32::from_rgb(16, 185, 129)),
             );
+            ui.label(
+                egui::RichText::new(format!("OS Terdeteksi: Windows {}", self.drivers_state.os_arch))
+                    .size(11.5)
+                    .color(egui::Color32::from_rgb(96, 165, 250)),
+            );
+            if let Some(dl_msg) = self.drivers_state.download_status.lock().unwrap().clone() {
+                ui.label(
+                    egui::RichText::new(dl_msg)
+                        .size(12.0)
+                        .strong()
+                        .color(egui::Color32::from_rgb(245, 158, 11)),
+                );
+            }
         });
 
         let query = self.drivers_state.search_query.to_lowercase();
@@ -1889,6 +2006,15 @@ impl ApAiOApp {
             }
         });
 
+        ui.columns(2, |cols| {
+            if cols[0].add_sized([cols[0].available_width(), 42.0], egui::Button::new("Reset Cache\nWindows Update")).clicked() {
+                self.reset_windows_update();
+            }
+            if cols[1].add_sized([cols[1].available_width(), 42.0], egui::Button::new("Kembalikan IP & DNS\nke Otomatis (DHCP)")).clicked() {
+                self.reset_dhcp_ip();
+            }
+        });
+
         ui.add_space(6.0);
         ui.label(egui::RichText::new("Pintasan Cepat Windows").strong());
 
@@ -1962,6 +2088,7 @@ impl ApAiOApp {
         ui.label(egui::RichText::new("Catatan Pembaruan (Changelog)").strong());
         Self::card_frame(ui).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            ui.label("• v1.0.9 — Manajemen Startup Apps, Reset Cache Windows Update, DHCP Otomatis, Deteksi OS 64/32-bit & Indikator Download Driver.");
             ui.label("• v1.0.8 — Menu Alat Teknisi: Info Lisensi Windows, Backup/Restore Driver, & Scanner IP LAN.");
             ui.label("• v1.0.7 — Menu Download Driver Printer Official + deteksi status ONLINE/OFFLINE otomatis.");
             ui.label("• v1.0.0 — Tema Modern Minimalis (Fluent Dark), Engine Native USB RAW (src/resetter.rs), & Auto-Release GitHub Actions.");

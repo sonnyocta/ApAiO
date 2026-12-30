@@ -13,7 +13,7 @@ pub struct DriverEntry {
     pub brand: String,
     pub model: String,
     pub arch: String,
-    pub link_type: String, // "direct" atau "page"
+    pub link_type: String,
     pub url: String,
 }
 
@@ -31,27 +31,41 @@ pub struct DriversState {
     pub search_query: String,
     pub selected_brand: String,
     pub status_msg: String,
+    pub os_arch: String,
     pub is_loading: bool,
     pub is_checking_all: bool,
+    pub download_status: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for DriversState {
     fn default() -> Self {
+        let os_arch = if cfg!(target_pointer_width = "64")
+            || std::env::var("PROCESSOR_ARCHITECTURE")
+                .map(|a| a.contains("64"))
+                .unwrap_or(false)
+            || std::env::var("PROCESSOR_ARCHITEW6432").is_ok()
+        {
+            "64-bit".to_string()
+        } else {
+            "32-bit".to_string()
+        };
+
         Self {
             entries: Vec::new(),
             statuses: Arc::new(Mutex::new(HashMap::new())),
             search_query: String::new(),
             selected_brand: "Semua".to_string(),
-            status_msg: "Klik 'Muat Daftar Driver' untuk mengambil data terbaru dari GitHub."
+            status_msg: "Klik 'Muat Ulang Daftar' untuk mengambil data terbaru dari GitHub."
                 .to_string(),
+            os_arch,
             is_loading: false,
             is_checking_all: false,
+            download_status: Arc::new(Mutex::new(None)),
         }
     }
 }
 
 impl DriversState {
-    /// Ambil daftar driver dari drivers.json di GitHub (format dipisah JSON sederhana via PowerShell)
     pub fn fetch_drivers(&mut self) {
         self.is_loading = true;
         self.status_msg = "Mengambil drivers.json dari GitHub...".to_string();
@@ -86,12 +100,13 @@ impl DriversState {
                     }
                 }
                 self.status_msg = format!(
-                    "Berhasil memuat {} driver. Klik 'Cek Status Semua Link' untuk deteksi ONLINE/OFFLINE.",
-                    self.entries.len()
+                    "Berhasil memuat {} driver (OS terdeteksi: Windows {}).",
+                    self.entries.len(),
+                    self.os_arch
                 );
             } else {
-                self.status_msg = "Gagal memuat drivers.json. Pastikan file sudah di-push ke GitHub."
-                    .to_string();
+                self.status_msg =
+                    "Gagal memuat drivers.json. Pastikan file sudah di-push ke GitHub.".to_string();
             }
         } else {
             self.status_msg = "Gagal menjalankan PowerShell untuk mengambil data.".to_string();
@@ -99,7 +114,6 @@ impl DriversState {
         self.is_loading = false;
     }
 
-    /// Cek semua link secara paralel di background thread
     pub fn check_all_links(&mut self) {
         if self.entries.is_empty() {
             return;
@@ -128,27 +142,53 @@ impl DriversState {
         self.is_checking_all = false;
     }
 
-    /// Download & jalankan installer untuk link bertipe "direct"
     pub fn download_and_run(&mut self, model: &str, url: &str) {
         let safe_name = model.replace(' ', "_").replace('/', "_");
         let target_path = std::env::temp_dir().join(format!("{}_installer.exe", safe_name));
         let url_esc = url.replace('\'', "''");
         let path_esc = target_path.to_string_lossy().replace('\'', "''");
+        let model_owned = model.to_string();
+        let dl_status = Arc::clone(&self.download_status);
 
-        self.status_msg = format!("Mengunduh installer {}...", model);
+        *dl_status.lock().unwrap() = Some(format!("Sedang mengunduh {}...", model_owned));
 
-        let dl_cmd = format!(
-            "Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing; Start-Process -FilePath '{}'",
-            url_esc, path_esc, path_esc
-        );
+        thread::spawn(move || {
+            let dl_cmd = format!(
+                "Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing",
+                url_esc, path_esc
+            );
+            let res = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &dl_cmd])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
 
-        let _ = Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &dl_cmd])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+            if let Ok(out) = res {
+                if out.status.success() && target_path.exists() {
+                    *dl_status.lock().unwrap() = Some(format!(
+                        "Selesai! Menjalankan installer {}...",
+                        model_owned
+                    ));
+                    let _ = Command::new("powershell")
+                        .args([
+                            "-NoProfile",
+                            "-WindowStyle",
+                            "Hidden",
+                            "-Command",
+                            &format!("Start-Process -FilePath '{}'", path_esc),
+                        ])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                } else {
+                    *dl_status.lock().unwrap() =
+                        Some(format!("Gagal mengunduh {}. Cek koneksi atau link.", model_owned));
+                }
+            } else {
+                *dl_status.lock().unwrap() =
+                    Some("Gagal menjalankan PowerShell untuk mengunduh.".to_string());
+            }
+        });
     }
 
-    /// Buka halaman resmi di browser untuk link bertipe "page"
     pub fn open_in_browser(&self, url: &str) {
         let _ = Command::new("cmd")
             .args(["/C", "start", "", url])
@@ -180,7 +220,6 @@ fn check_single_url(url: &str) -> LinkStatus {
     {
         let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if let Ok(num) = code.parse::<u16>() {
-            // 200-399 = ONLINE; 403/405 sering berarti server resmi menolak HEAD tapi link tetap aktif
             if (200..400).contains(&num) || num == 403 || num == 405 {
                 return LinkStatus::Online;
             }
