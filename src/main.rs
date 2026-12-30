@@ -21,6 +21,138 @@ use winreg::RegKey;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogAction {
+    Reset,
+    HeadCleaning,
+    SpoolerReset,
+    FirmwareUpdate,
+    Other,
+}
+
+impl LogAction {
+    fn label(&self) -> &'static str {
+        match self {
+            LogAction::Reset => "Reset printer",
+            LogAction::HeadCleaning => "Head cleaning",
+            LogAction::SpoolerReset => "Reset spooler",
+            LogAction::FirmwareUpdate => "Update firmware",
+            LogAction::Other => "Lainnya",
+        }
+    }
+
+    fn from_str(value: &str) -> Self {
+        match value {
+            "Reset printer" => LogAction::Reset,
+            "Head cleaning" => LogAction::HeadCleaning,
+            "Reset spooler" => LogAction::SpoolerReset,
+            "Update firmware" => LogAction::FirmwareUpdate,
+            _ => LogAction::Other,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LogRecord {
+    timestamp: String,
+    action: LogAction,
+    printer: String,
+    result: String,
+    note: String,
+}
+
+impl LogRecord {
+    fn to_row(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}",
+            self.timestamp,
+            self.action.label(),
+            self.printer.replace('|', " "),
+            self.result.replace('|', " "),
+            self.note.replace('|', " ")
+        )
+    }
+
+    fn from_row(row: &str) -> Option<Self> {
+        let parts: Vec<&str> = row.split('|').collect();
+        if parts.len() != 5 {
+            return None;
+        }
+        Some(Self {
+            timestamp: parts[0].to_string(),
+            action: LogAction::from_str(parts[1]),
+            printer: parts[2].to_string(),
+            result: parts[3].to_string(),
+            note: parts[4].to_string(),
+        })
+    }
+}
+
+fn log_file_path() -> Option<std::path::PathBuf> {
+    std::env::var("APPDATA")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .map(|base| base.join("ApAiO"))
+        .map(|dir| {
+            let _ = fs::create_dir_all(&dir);
+            dir.join("maintenance_log.csv")
+        })
+}
+
+fn load_log() -> Vec<LogRecord> {
+    let Some(path) = log_file_path() else {
+        return Vec::new();
+    };
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(LogRecord::from_row)
+        .collect()
+}
+
+fn save_log(records: &[LogRecord]) -> Result<(), String> {
+    let Some(path) = log_file_path() else {
+        return Err("Folder aplikasi tidak ditemukan.".to_string());
+    };
+    let mut body = String::new();
+    for record in records {
+        body.push_str(&record.to_row());
+        body.push('\n');
+    }
+    fs::write(path, body).map_err(|e| format!("Gagal menyimpan log: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LogAction, LogRecord};
+
+    #[test]
+    fn log_record_roundtrips_through_csv_row() {
+        let record = LogRecord {
+            timestamp: "1767000000".to_string(),
+            action: LogAction::HeadCleaning,
+            printer: "Printer Epson".to_string(),
+            result: "Berhasil".to_string(),
+            note: "Membersihkan head dengan catatan dasar".to_string(),
+        };
+
+        let row = record.to_row();
+        let parsed = LogRecord::from_row(&row).expect("log row should parse");
+
+        assert_eq!(parsed.timestamp, record.timestamp);
+        assert_eq!(parsed.action, record.action);
+        assert_eq!(parsed.printer, record.printer);
+        assert_eq!(parsed.result, record.result);
+        assert_eq!(parsed.note, record.note);
+    }
+
+    #[test]
+    fn invalid_log_row_is_ignored() {
+        assert!(LogRecord::from_row("not enough|fields").is_none());
+    }
+}
+
 fn load_app_icon() -> egui::IconData {
     let icon_bytes = include_bytes!("../icon.png");
     eframe::icon_data::from_png_bytes(icon_bytes)
@@ -104,6 +236,7 @@ enum Page {
     Startup,
     Hardware,
     Maintenance,
+    MaintenanceLog,
     Updates,
 }
 
@@ -462,6 +595,12 @@ struct ApAiOApp {
     update_url: Option<String>,
     update_exe_url: Option<String>,
     update_available: bool,
+    maintenance_log: Vec<LogRecord>,
+    log_action: LogAction,
+    log_printer: String,
+    log_note: String,
+    log_result: String,
+    show_clear_log_confirm: bool,
 }
 
 impl Default for ApAiOApp {
@@ -490,6 +629,12 @@ impl Default for ApAiOApp {
             update_url: None,
             update_exe_url: None,
             update_available: false,
+            maintenance_log: load_log(),
+            log_action: LogAction::Reset,
+            log_printer: String::new(),
+            log_note: String::new(),
+            log_result: "Berhasil".to_string(),
+            show_clear_log_confirm: false,
         };
         app.refresh_printers();
         app
@@ -1015,6 +1160,9 @@ impl eframe::App for ApAiOApp {
                 if nav_btn(ui, "Perawatan & Sistem", self.page == Page::Maintenance).clicked() {
                     self.page = Page::Maintenance;
                 }
+                if nav_btn(ui, "Log Perawatan", self.page == Page::MaintenanceLog).clicked() {
+                    self.page = Page::MaintenanceLog;
+                }
                 if nav_btn(ui, "Update Aplikasi", self.page == Page::Updates).clicked() {
                     self.page = Page::Updates;
                 }
@@ -1044,6 +1192,7 @@ impl eframe::App for ApAiOApp {
                 Page::Startup => self.ui_startup(ui),
                 Page::Hardware => self.ui_hardware(ui),
                 Page::Maintenance => self.ui_maintenance(ui),
+                Page::MaintenanceLog => self.ui_maintenance_log(ui, ctx),
                 Page::Updates => self.ui_updates(ui),
             });
 
@@ -2056,6 +2205,26 @@ impl ApAiOApp {
         });
     }
 
+    fn chrono_like_timestamp() -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("{now}")
+    }
+
+    fn save_maintenance_log(&mut self) -> Result<(), String> {
+        let record = LogRecord {
+            timestamp: Self::chrono_like_timestamp(),
+            action: self.log_action.clone(),
+            printer: self.log_printer.trim().to_string(),
+            result: self.log_result.trim().to_string(),
+            note: self.log_note.trim().to_string(),
+        };
+        self.maintenance_log.push(record);
+        save_log(&self.maintenance_log)
+    }
+
     fn ui_maintenance(&mut self, ui: &mut egui::Ui) {
         ui.heading("Perawatan & Sistem");
         ui.label(egui::RichText::new("Pembersih cepat, perbaikan jaringan, dan pintasan Windows.").color(egui::Color32::from_rgb(148, 163, 184)));
@@ -2125,6 +2294,152 @@ impl ApAiOApp {
         }
     }
 
+    fn ui_maintenance_log(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Log Perawatan");
+        ui.label(
+            egui::RichText::new("Catat aksi perawatan tanpa perlu printer aktif, supaya riwayatnya tetap ada.")
+                .color(egui::Color32::from_rgb(148, 163, 184)),
+        );
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            Self::card_frame(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(egui::RichText::new("Catat Aksi Baru").strong().size(14.0));
+
+                ui.horizontal(|ui| {
+                    ui.label("Aksi:");
+                    egui::ComboBox::from_id_source("log_action_combo")
+                        .width(220.0)
+                        .selected_text(self.log_action.label())
+                        .show_ui(ui, |ui| {
+                            for action in [
+                                LogAction::Reset,
+                                LogAction::HeadCleaning,
+                                LogAction::SpoolerReset,
+                                LogAction::FirmwareUpdate,
+                                LogAction::Other,
+                            ] {
+                                ui.selectable_value(&mut self.log_action, action, action.label());
+                            }
+                        });
+                    ui.label("Hasil:");
+                    egui::ComboBox::from_id_source("log_result_combo")
+                        .width(160.0)
+                        .selected_text(&self.log_result)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.log_result, "Berhasil".to_string(), "Berhasil");
+                            ui.selectable_value(&mut self.log_result, "Perlu Tindakan".to_string(), "Perlu Tindakan");
+                            ui.selectable_value(&mut self.log_result, "Gagal".to_string(), "Gagal");
+                        });
+                });
+
+                ui.add_space(6.0);
+                ui.label("Printer (opsional):");
+                ui.text_edit_singleline(&mut self.log_printer);
+                ui.add_space(4.0);
+                ui.label("Catatan:");
+                ui.text_edit_multiline(&mut self.log_note);
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("Simpan Log").strong())
+                                .fill(egui::Color32::from_rgb(37, 99, 235)),
+                        )
+                        .clicked()
+                    {
+                        match self.save_maintenance_log() {
+                            Ok(()) => self.add_log("Log perawatan disimpan.", false),
+                            Err(err) => self.add_log(err, true),
+                        }
+                        self.log_printer.clear();
+                        self.log_note.clear();
+                    }
+                    if ui.button("Export ke Notepad").clicked() {
+                        if let Some(path) = log_file_path() {
+                            let _ = Command::new("cmd")
+                                .args(["/C", "start", "", path.to_str().unwrap_or_default()])
+                                .spawn();
+                        } else {
+                            self.add_log("Lokasi log tidak tersedia.", true);
+                        }
+                    }
+                    if ui.button("Hapus Semua Log").clicked() {
+                        self.show_clear_log_confirm = true;
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Riwayat Terbaru").strong().size(14.0));
+            egui::ScrollArea::vertical()
+                .max_height(420.0)
+                .show(ui, |ui| {
+                    if self.maintenance_log.is_empty() {
+                        ui.label(
+                            egui::RichText::new("Belum ada catatan. Klik 'Simpan Log' untuk mulai.")
+                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                        );
+                    }
+                    for (index, record) in self.maintenance_log.iter().enumerate() {
+                        Self::card_frame(ui).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(&record.timestamp).monospace().color(egui::Color32::from_rgb(148, 163, 184)));
+                                ui.label(egui::RichText::new(record.action.label()).strong());
+                                ui.label(
+                                    egui::RichText::new(if record.printer.is_empty() {
+                                        "Tanpa printer".to_string()
+                                    } else {
+                                        format!("Printer: {}", record.printer)
+                                    })
+                                    .color(egui::Color32::from_rgb(203, 213, 225)),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&record.result)
+                                        .color(if record.result == "Berhasil" {
+                                            egui::Color32::from_rgb(16, 185, 129)
+                                        } else {
+                                            egui::Color32::from_rgb(239, 68, 68)
+                                        }),
+                                );
+                            });
+                            if !record.note.is_empty() {
+                                ui.label(record.note.clone());
+                            }
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(format!("Entri #{}", self.maintenance_log.len() - index)).size(11.0).color(egui::Color32::from_rgb(100, 116, 139)));
+                        });
+                    }
+                });
+        });
+
+        if self.show_clear_log_confirm {
+            egui::Window::new("Konfirmasi Hapus Log")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("Hapus semua catatan perawatan? Tindakan ini tidak bisa dibatalkan.");
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(egui::Button::new("Ya, Hapus").fill(egui::Color32::from_rgb(220, 38, 38)))
+                            .clicked()
+                        {
+                            self.maintenance_log.clear();
+                            let _ = save_log(&self.maintenance_log);
+                            self.show_clear_log_confirm = false;
+                        }
+                        if ui.button("Batal").clicked() {
+                            self.show_clear_log_confirm = false;
+                        }
+                    });
+                });
+        }
+    }
+
     fn ui_updates(&mut self, ui: &mut egui::Ui) {
         ui.heading("Update Aplikasi");
         Self::card_frame(ui).show(ui, |ui| {
@@ -2168,6 +2483,7 @@ impl ApAiOApp {
         ui.label(egui::RichText::new("Catatan Pembaruan (Changelog)").strong());
         Self::card_frame(ui).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            ui.label("• v1.1.0 — Ringkasan penggunaan RAM & ruang seluruh partisi lokal, plus tombol pindai ulang.");
             ui.label("• v1.0.9 — Manajemen Startup Apps, Reset Cache Windows Update, DHCP Otomatis, Deteksi OS 64/32-bit & Indikator Download Driver.");
             ui.label("• v1.0.8 — Menu Alat Teknisi: Info Lisensi Windows, Backup/Restore Driver, & Scanner IP LAN.");
             ui.label("• v1.0.7 — Menu Download Driver Printer Official + deteksi status ONLINE/OFFLINE otomatis.");
