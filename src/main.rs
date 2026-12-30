@@ -1,12 +1,14 @@
 #![windows_subsystem = "windows"]
 
 mod drivers;
+mod metrics;
 mod resetter;
 mod startup;
 mod tools;
 
 use drivers::{DriversState, LinkStatus};
 use eframe::egui;
+use metrics::{summarize_storage, MemoryUsage};
 use startup::StartupState;
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -131,8 +133,8 @@ struct DiskInfo {
 #[derive(Clone)]
 struct VolumeInfo {
     letter: String,
-    total_gb: f32,
-    free_gb: f32,
+    total_bytes: u64,
+    free_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -159,6 +161,7 @@ struct HardwareReport {
     mobo_info: String,
     total_ram_gb: u64,
     total_disk_gb: u64,
+    memory_usage: Option<MemoryUsage>,
     disks: Vec<DiskInfo>,
     volumes: Vec<VolumeInfo>,
     ram_sticks: Vec<RamStick>,
@@ -171,7 +174,7 @@ impl HardwareReport {
     fn scan() -> Self {
         let mut report = Self {
             scanned: true,
-            status_msg: "Pemindaian hardware & total kapasitas selesai.".to_string(),
+            status_msg: "Pemindaian hardware, penggunaan RAM, dan ruang drive selesai.".to_string(),
             ..Default::default()
         };
 
@@ -225,9 +228,9 @@ Get-PhysicalDisk | ForEach-Object {
 
         let vol_script = r#"
 Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
-    $tot = [math]::Round($_.Size / 1GB, 1)
-    $free = [math]::Round($_.FreeSpace / 1GB, 1)
-    "$($_.DeviceID)|$tot|$free"
+    $total = [uint64]$_.Size
+    $free = [uint64]$_.FreeSpace
+    "$($_.DeviceID)|$total|$free"
 }
 "#;
         if let Ok(out) = Command::new("powershell")
@@ -239,13 +242,40 @@ Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
             for line in text.lines() {
                 let parts: Vec<&str> = line.trim().split('|').collect();
                 if parts.len() >= 3 && !parts[0].is_empty() {
-                    let total_gb: f32 = parts[1].trim().replace(',', ".").parse().unwrap_or(0.0);
-                    let free_gb: f32 = parts[2].trim().replace(',', ".").parse().unwrap_or(0.0);
+                    let total_bytes: u64 = parts[1].trim().parse().unwrap_or(0);
+                    let free_bytes: u64 = parts[2].trim().parse().unwrap_or(0);
+                    if total_bytes == 0 {
+                        continue;
+                    }
                     report.volumes.push(VolumeInfo {
                         letter: parts[0].trim().to_string(),
-                        total_gb,
-                        free_gb,
+                        total_bytes,
+                        free_bytes: free_bytes.min(total_bytes),
                     });
+                }
+            }
+        }
+
+        let memory_script = r#"
+$os = Get-CimInstance Win32_OperatingSystem
+"MEM|$($os.TotalVisibleMemorySize)|$($os.FreePhysicalMemory)"
+"#;
+        if let Ok(out) = Command::new("powershell")
+            .args(["-NoProfile", "-Command", memory_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some(values) = line.trim().strip_prefix("MEM|") {
+                    let mut values = values.split('|');
+                    if let (Some(total), Some(available)) = (values.next(), values.next()) {
+                        if let (Ok(total), Ok(available)) =
+                            (total.trim().parse::<u64>(), available.trim().parse::<u64>())
+                        {
+                            report.memory_usage = MemoryUsage::from_kib(total, available);
+                        }
+                    }
                 }
             }
         }
@@ -1837,22 +1867,66 @@ impl ApAiOApp {
                 ui.set_min_width(ui.available_width());
                 ui.label(egui::RichText::new("Ringkasan Total Kapasitas").strong().size(14.0));
                 let total_tb = self.hardware.total_disk_gb as f32 / 1000.0;
+                let storage = summarize_storage(
+                    self.hardware
+                        .volumes
+                        .iter()
+                        .map(|volume| (volume.total_bytes, volume.free_bytes)),
+                );
+                let gib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(format!("Total RAM: {} GB", self.hardware.total_ram_gb))
+                        egui::RichText::new(format!("Total RAM terpasang: {} GB", self.hardware.total_ram_gb))
                             .strong()
                             .color(egui::Color32::from_rgb(96, 165, 250)),
                     );
                     ui.label("   •   ");
                     ui.label(
                         egui::RichText::new(format!(
-                            "Total Penyimpanan: {} GB (~{:.2} TB)",
+                            "Total disk fisik: {} GB (~{:.2} TB)",
                             self.hardware.total_disk_gb, total_tb
                         ))
                         .strong()
                         .color(egui::Color32::from_rgb(96, 165, 250)),
                     );
                 });
+
+                ui.separator();
+                ui.label(egui::RichText::new("Penggunaan RAM saat ini").strong());
+                if let Some(memory) = self.hardware.memory_usage {
+                    ui.add(
+                        egui::ProgressBar::new(memory.used_fraction().clamp(0.0, 1.0))
+                            .desired_width(ui.available_width())
+                            .text(format!("{:.0}% terpakai", memory.used_fraction() * 100.0)),
+                    );
+                    ui.label(format!(
+                        "Terpakai {:.1} / {:.1} GB  |  Tersedia {:.1} GB",
+                        gib(memory.used_bytes),
+                        gib(memory.total_bytes),
+                        gib(memory.available_bytes)
+                    ));
+                } else {
+                    ui.label("Data penggunaan RAM tidak tersedia.");
+                }
+
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Ruang seluruh partisi lokal").strong());
+                if storage.total_bytes > 0 {
+                    ui.add(
+                        egui::ProgressBar::new(storage.used_fraction().clamp(0.0, 1.0))
+                            .desired_width(ui.available_width())
+                            .text(format!("{:.0}% terpakai", storage.used_fraction() * 100.0)),
+                    );
+                    ui.label(format!(
+                        "Terpakai {:.1} / {:.1} GB  |  Tersisa {:.1} GB",
+                        gib(storage.used_bytes),
+                        gib(storage.total_bytes),
+                        gib(storage.free_bytes)
+                    ));
+                } else {
+                    ui.label("Data ruang partisi tidak tersedia.");
+                }
             });
 
             Self::card_frame(ui).show(ui, |ui| {
@@ -1869,11 +1943,17 @@ impl ApAiOApp {
                     ui.label(egui::RichText::new("Data partisi tidak tersedia.").color(egui::Color32::from_rgb(148, 163, 184)));
                 } else {
                     for v in &self.hardware.volumes {
-                        let used = (v.total_gb - v.free_gb).max(0.0);
-                        let pct = if v.total_gb > 0.0 { (used / v.total_gb) * 100.0 } else { 0.0 };
+                        let total_gb = v.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let free_gb = v.free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let used_gb = total_gb - free_gb;
+                        let pct = if total_gb > 0.0 {
+                            (used_gb / total_gb) * 100.0
+                        } else {
+                            0.0
+                        };
                         ui.label(format!(
                             "• Drive {} — Terpakai {:.1} GB / Total {:.1} GB ({:.0}%)  |  Kosong: {:.1} GB",
-                            v.letter, used, v.total_gb, pct, v.free_gb
+                            v.letter, used_gb, total_gb, pct, free_gb
                         ));
                     }
                 }
